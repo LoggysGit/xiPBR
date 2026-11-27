@@ -8,8 +8,7 @@ from modules import bridge, datamanager, interface
 def system_thread(  system_queue: Queue,
                     gui_queue: Queue,
                     stm_bridge: bridge.Bridge,
-                    dat_man: datamanager.DataManager,
-                    app: interface.App  ):
+                    dat_man: datamanager.DataManager ):
     """ System thread """
     while True:
         stm_bridge.listen()
@@ -56,7 +55,7 @@ if __name__ == "__main__":
     sys_thread = threading.Thread(
         target=system_thread,
         args=(sys_command_buffer, gui_command_buffer,
-              stm_bridge, dat_man, app),
+              stm_bridge, dat_man),
         daemon=True)
     sys_thread.start()
 

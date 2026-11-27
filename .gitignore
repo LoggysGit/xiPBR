@@ -4,7 +4,7 @@
 **/__pycache__
 **/xipbr_host.egg-info
 
-**/__saved__
+**/_saved_
 **/build
 
 *.log

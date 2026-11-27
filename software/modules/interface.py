@@ -4,6 +4,7 @@ import math
 import tkinter.font as tkfont
 from collections import deque
 from datetime import datetime
+from pathlib import Path
 from queue import Empty, Queue
 from typing import Any
 
@@ -11,6 +12,8 @@ import customtkinter as ctk
 
 from .config import *
 from .datamanager import DataManager
+
+STORAGE_REFRESH_MS = 2000   # how often the UI re-reads the latest values from the DB
 
 # Static captions
 NAV = (("home", "◎"), ("telemetry", "≡"), ("console", ">_"), ("settings", "⚙"))
@@ -23,9 +26,11 @@ STATS = (
 TELEMETRY_METRICS = ("temp", "ph", "turbidity_percent", "water_level_ok", "uptime_sec", "state_code")
 TELEMETRY_RANGES = ("now", "week_ago", "month_ago", "last_week", "last_month")
 
+
 def card(parent: Any, radius: int = R_CARD, fg: str = C_CARD) -> ctk.CTkFrame:
     """ Rounded panel with a thin border """
     return ctk.CTkFrame(parent, corner_radius=radius, fg_color=fg, border_width=1, border_color=C_BORDER)
+
 
 class App(ctk.CTk):
     """ UI App """
@@ -37,7 +42,7 @@ class App(ctk.CTk):
 
         self.system_queue, self.ui_queue = system_queue, ui_queue
         self.gui_command_buffer: Queue[Any] = Queue()
-        self.data_manager = data_manager or DataManager(system_queue, ui_queue)
+        self.data_manager = data_manager if data_manager is not None else DataManager(system_queue, ui_queue)
 
         self.title("xiPBR ControlApp")
         self.geometry(f"{WINDOW_W}x{WINDOW_H}")
@@ -83,7 +88,9 @@ class App(ctk.CTk):
         self.content.grid_columnconfigure(0, weight=1)
         self.content.grid_rowconfigure(0, weight=1)
 
+        self._load_log_file()
         self._sync_from_storage()
+        self._storage_tick()
         self.router("home")
         self._poll_commands()
 
@@ -111,19 +118,74 @@ class App(ctk.CTk):
             "cycle_pos": 0.0,
         }
 
+    def _fmt_log(self, log_type: str, msg: str) -> str:
+        """ Format log line strictly as [APP] (UI | <type>) <log> """
+        return f"[APP] (UI | {log_type}) {msg}"
+
+    def _resolve_log_path(self) -> Path | None:
+        """ Resolve log file path from DataManager or config defaults """
+        for attr in ("log_path", "log_file", "logs_path", "log_filepath"):
+            val = getattr(self.data_manager, attr, None)
+            if val:
+                return Path(val)
+        for const in ("LOG_FILE", "LOG_PATH", "LOGS_FILE"):
+            val = globals().get(const)
+            if val:
+                return Path(val)
+        default_path = Path("data/logs.log")
+        return default_path if default_path.exists() else None
+
+    def _load_log_file(self) -> None:
+        """ Load existing log lines from the log file into console history at startup """
+        path = self._resolve_log_path()
+        if path is None or not path.exists():
+            return
+        try:
+            with path.open("r", encoding="utf-8", errors="replace") as f:
+                for raw_line in f:
+                    line = raw_line.rstrip("\r\n")
+                    if line:
+                        self.log_lines.append(line)
+        except Exception as e:
+            self.log_lines.append(self._fmt_log("ERROR", f"Failed to read log file {path}: {e}"))
+
+    def _read_metric(self, metric: str) -> Any:
+        """ Read latest telemetry metric via DataManager and log debug info """
+        try:
+            val = self.data_manager.get_telemetry(metric, "now")
+            self.data_manager.write_log(self._fmt_log("DEBUG", f"DB read {metric} (now) -> {val!r}"))
+            return val
+        except Exception as e:
+            self.data_manager.write_log(self._fmt_log("ERROR", f"DB read {metric} (now) failed: {e}"))
+            raise
+
     def _sync_from_storage(self) -> None:
         """ Load data into self.data """
-        temp_val = self.data_manager.get_telemetry("temp", "now")
+        updates: dict[str, Any] = {}
+
+        temp_val = self._read_metric("temp")
         if temp_val is not None:
-            self.data["temp"] = f"{float(temp_val):.1f}"
+            updates["temp"] = f"{float(temp_val):.1f}"
 
-        ph_val = self.data_manager.get_telemetry("ph", "now")
+        ph_val = self._read_metric("ph")
         if ph_val is not None:
-            self.data["ph"] = f"{float(ph_val):.1f}"
+            updates["ph"] = f"{float(ph_val):.1f}"
 
-        wl_val = self.data_manager.get_telemetry("water_level_ok", "now")
+        wl_val = self._read_metric("water_level_ok")
         if wl_val is not None:
-            self.data["water_level"] = "OK" if bool(wl_val) else "LOW"
+            updates["water_level"] = "OK" if bool(wl_val) else "LOW"
+
+        if updates:
+            self.update_data(updates)
+
+    def _storage_tick(self) -> None:
+        """ Periodic DB refresh """
+        try:
+            self._sync_from_storage()
+        except Exception as e:
+            self.data_manager.write_log(self._fmt_log("ERROR", f"Storage sync error: {e}"))
+        finally:
+            self.after(STORAGE_REFRESH_MS, self._storage_tick)
 
     def _font(self, size: int, style: str = "normal", mono: bool = False) -> tuple[str, int, str]:
         return (self._mono if mono else self._sans, size, style)
@@ -176,34 +238,37 @@ class App(ctk.CTk):
 
     def _poll_commands(self) -> None:
         """ Process GUI commands """
-        while True:
-            try:
-                item = self.gui_command_buffer.get_nowait()
-            except Empty:
-                break
+        try:
+            while True:
+                try:
+                    item = self.gui_command_buffer.get_nowait()
+                except Empty:
+                    break
 
-            try:
-                command, payload = item
-                match command:
+                try:
+                    command, payload = item
+                    match command:
 
-                    # Unknown command #
-                    case _:
-                        self.data_manager.write_log(f"[APP] (SYSTEM | WARN) Unknown command: {command}")
+                        # Unknown command #
+                        case _:
+                            self.data_manager.write_log(self._fmt_log("WARN", f"Unknown command: {command}"))
 
-            except ValueError:
-                self.data_manager.write_log(f"[APP] (SYSTEM | ERROR) Wrong command structure (CMD, PAYLOAD): {item}")
+                except ValueError:
+                    self.data_manager.write_log(
+                        self._fmt_log("ERROR", f"Wrong command structure (CMD, PAYLOAD): {item}")
+                    )
 
-            except Exception as e:
-                self.data_manager.write_log(f"[APP] (SYSTEM | ERROR) System thread error: {e}")
+                except Exception as e:
+                    self.data_manager.write_log(self._fmt_log("ERROR", f"System thread error: {e}"))
 
-            finally:
-                self.gui_command_buffer.task_done()
+                finally:
+                    self.gui_command_buffer.task_done()
 
-        clock = datetime.now().strftime(CLOCK_FORMAT)
-        if clock != self.data["clock"]:
-            self.update_data({"clock": clock})
-
-        self.after(150, self._poll_commands)
+            clock = datetime.now().strftime(CLOCK_FORMAT)
+            if clock != self.data["clock"]:
+                self.update_data({"clock": clock})
+        finally:
+            self.after(150, self._poll_commands)
 
     def update_data(self, new: dict[str, Any]) -> None:
         """ Merges new values into self.data and refreshes UI """
@@ -216,15 +281,16 @@ class App(ctk.CTk):
         if new.keys() & {"wifi_level", "day_fraction", "cycle_pos"}:
             self._draw_canvases()
 
-    def log(self, text: str) -> None:
+    def log(self, text: str, log_type: str = "INFO") -> None:
         """ Append a line to log file and console history """
-        self.data_manager.write_log(text)
-        line = f"[{datetime.now():%H:%M:%S}] {text}"
+        formatted = self._fmt_log(log_type, text)
+        self.data_manager.write_log(formatted)
+        line = f"[{datetime.now():%H:%M:%S}] {formatted}"
         self.log_lines.append(line)
 
         if (preview := self.refs.get("console_preview")) is not None:
             preview.configure(text=self._tail())
-    
+
         if (box := self.refs.get("console_box")) is not None:
             box.configure(state="normal")
             box.insert("end", line + "\n")
@@ -387,8 +453,36 @@ class App(ctk.CTk):
         self._draw_canvases()
 
     def telemetryPage(self, parent: ctk.CTkFrame) -> None:
-        """ Elaborated telemetry page """
-        # Work with the sketch
+        """ Elaborated telemetry page placeholder """
+        parent.grid_columnconfigure(0, weight=1)
+        parent.grid_rowconfigure(0, weight=1)
+
+        panel = card(parent)
+        panel.grid(row=0, column=0, sticky="nsew")
+        panel.grid_columnconfigure(0, weight=1)
+        panel.grid_rowconfigure(2, weight=1)
+
+        self._lbl(panel, "Telemetry", size=18, style="bold").grid(
+            row=0, column=0, sticky="w", padx=20, pady=(18, 4)
+        )
+        self._lbl(
+            panel,
+            "Telemetry charts and historical range view are in progress.",
+            size=13, color=C_MUTED,
+        ).grid(row=1, column=0, sticky="w", padx=20, pady=(0, 14))
+
+        placeholder = card(panel, R_TILE, C_CARD_ALT)
+        placeholder.grid(row=2, column=0, sticky="nsew", padx=20, pady=(0, 20))
+        placeholder.grid_columnconfigure(0, weight=1)
+        placeholder.grid_rowconfigure(0, weight=1)
+
+        metrics_preview = ", ".join(TELEMETRY_METRICS)
+        ranges_preview = ", ".join(TELEMETRY_RANGES)
+        self._lbl(
+            placeholder,
+            f"Placeholder — metrics: {metrics_preview}\nranges: {ranges_preview}",
+            size=12, mono=True, color=C_MUTED, justify="center",
+        ).grid(row=0, column=0, padx=16, pady=16)
 
     def settingsPage(self, parent: ctk.CTkFrame) -> None:
         """ Settings page dispatching changes to system_queue """
@@ -402,14 +496,15 @@ class App(ctk.CTk):
         )
 
         fields = (
-            ("Target temperature (°C)", "target_temp"),
-            ("Target pH", "target_ph"),
-            ("Aeration day (%)", "aeration_day"),
-            ("Aeration night (%)", "aeration_night"),
+            ("Target temperature (°C)", "target_temp", 0.0, 60.0),
+            ("Target pH", "target_ph", 0.0, 14.0),
+            ("Aeration day (%)", "aeration_day", 0.0, 100.0),
+            ("Aeration night (%)", "aeration_night", 0.0, 100.0),
         )
         entries: dict[str, ctk.CTkEntry] = {}
+        bounds: dict[str, tuple[float, float]] = {}
 
-        for idx, (label_text, key) in enumerate(fields, start=1):
+        for idx, (label_text, key, min_v, max_v) in enumerate(fields, start=1):
             self._lbl(panel, label_text, size=14, color=C_MUTED).grid(
                 row=idx, column=0, sticky="w", padx=20, pady=8
             )
@@ -422,11 +517,42 @@ class App(ctk.CTk):
                 ent.insert(0, str(cur_val))
             ent.grid(row=idx, column=1, sticky="ew", padx=20, pady=8)
             entries[key] = ent
+            bounds[key] = (min_v, max_v)
+
+        error_color = globals().get("C_ERROR", "#e05252")
+        status_lbl = self._lbl(panel, "", size=12, color=error_color)
+        status_lbl.grid(row=len(fields) + 1, column=0, columnspan=2, sticky="w", padx=20, pady=(4, 0))
 
         def apply_settings() -> None:
-            payload = {k: v.get().strip() for k, v in entries.items() if v.get().strip() != ""}
+            payload: dict[str, float] = {}
+            has_error = False
+
+            for k, ent in entries.items():
+                raw = ent.get().strip().replace(",", ".")
+                if raw == "":
+                    ent.configure(border_color=C_BORDER)
+                    continue
+
+                try:
+                    val = float(raw)
+                    min_v, max_v = bounds[k]
+                    if not math.isfinite(val) or not (min_v <= val <= max_v):
+                        raise ValueError("Out of range")
+                except ValueError:
+                    ent.configure(border_color=error_color)
+                    has_error = True
+                else:
+                    ent.configure(border_color=C_BORDER)
+                    payload[k] = val
+
+            if has_error:
+                status_lbl.configure(text="Check highlighted fields: enter valid numbers within range.")
+                return
+
+            status_lbl.configure(text="")
             if not payload:
                 return
+
             self.update_data(payload)
             self.system_queue.put(("ui_event", {"event": "update_settings", "settings": payload}))
             self.log(f"Settings updated: {payload}")
@@ -436,7 +562,7 @@ class App(ctk.CTk):
             font=self._font(13, "bold"), text_color=C_ACCENT, fg_color="transparent",
             hover_color=C_CARD_ALT, border_width=1, border_color=C_ACCENT,
             command=apply_settings,
-        ).grid(row=len(fields) + 1, column=1, sticky="e", padx=20, pady=(14, 20))
+        ).grid(row=len(fields) + 2, column=1, sticky="e", padx=20, pady=(10, 20))
 
     def consolePage(self, parent: ctk.CTkFrame) -> None:
         """ Console page """

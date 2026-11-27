@@ -34,8 +34,8 @@ OS = "STM_PORT"
 
 SECONDS_DAY = 86400
 ALLOWED_TELEMETRY_COLUMNS = {
-    "temp_in_100",
-    "ph_10",
+    "temp",
+    "ph",
     "turbidity_ntu_100",
     "water_level_ok",
     "uptime_sec",
