@@ -15,31 +15,26 @@ from .config import (
     CYCLE_SIZE, C_ACCENT, C_ACCENT_DIM, C_BG, C_BORDER, C_CARD, C_CARD_ALT,
     C_DAY, C_MOON, C_MUTED, C_NIGHT, C_SIDEBAR, C_TEXT, GAP, MONO_FONTS,
     RING_W, R_CARD, R_HERO, R_TILE, SANS_FONTS, TEL_REFRESH_MS,
-    TEL_SLOW_EVERY, WINDOW_H, WINDOW_W,
-)
+    TEL_SLOW_EVERY, WINDOW_H, WINDOW_W, )
 from .datamanager import DataManager
 
 # CONSTANTS #
 NAV = (("home", "◎"), ("telemetry", "≡"), ("console", ">_"), ("settings", "⚙"))
 TILES = (("TARGET TEMP", "target_temp", "°C"), ("TARGET pH", "target_ph", ""))
 READINGS = (("Current temperature", "temp", "°C"), ("Current pH", "ph", ""), ("Current turbidity", "turbidity", "%"))
-STATS = (
-    (("Aeration (day)", "aeration_day", "%"), ("Aeration (night)", "aeration_night", "%")),
-    (("Top Light", "light_top", "%"), ("Side Light", "light_side", "%"), ("Bottom Light", "light_bottom", "%")),
-)
+AERATION_ITEMS = (("Day", "aeration_day", "%"), ("Night", "aeration_night", "%"))
+LIGHT_ITEMS = (("Top Light", "light_top", "%"), ("Side Light", "light_side", "%"), ("Bottom Light", "light_bottom", "%"))
 
 MACHINE_STATES: dict[int, str] = {}
 TREND_ROWS = (("day", "day_ago"), ("week", "week_ago"))
 TREND_COLS = (
-    ("temp", "temp", "°", 1, False),
+    ("Temperature", "temp", "°", 1, False),
     ("pH", "ph", "", 2, False),
-    ("grow", "turbidity_percent", "%", 0, True),
-)
+    ("Grow", "turbidity_percent", "%", 0, True), )
 CHARTS = (
     ("temp", "Temperature", "°C", C_DAY, 1, 1.0),
     ("ph", "pH", "", C_NIGHT, 2, 0.4),
-    ("turbidity_percent", "Growth (turbidity)", "%", C_ACCENT, 1, 5.0),
-)
+    ("turbidity_percent", "Growth (turbidity)", "%", C_ACCENT, 1, 5.0), )
 CHART_SPANS = {"D": ("day", 86400), "W": ("week", 604800), "M": ("month", 2592000)}
 CHART_H = 150
 REACTOR_W, REACTOR_H = 112, 148
@@ -141,8 +136,25 @@ class App(ctk.CTk):
             "clock": "--:--  --.--.----",
             "wifi_level": 0,
             "day_fraction": 0.5,
-            "cycle_pos": 0.0,
+            "cycle_pos": self._current_day_pos(),
         }
+
+    def _current_day_pos(self) -> float:
+        """ Current time of day normalized """
+        now = datetime.now()
+        seconds_since_midnight = now.hour * 3600 + now.minute * 60 + now.second
+        return (seconds_since_midnight / 86400.0) % 1.0
+
+    def _read_wifi_level(self) -> int:
+        """ Reads Wi-Fi signal level """
+        try:
+            level = self.data_manager.get_wifi()
+            if level is None:
+                return 0
+            return max(0, min(3, int(level)))
+        except Exception as e:
+            self._warn_once(f"get_wifi() unavailable: {e}")
+            return 0
 
     def _format_log(self, log_type: str, msg: str) -> str:
         """ Format log line: [APP] (UI | <type>) <log> """
@@ -179,15 +191,17 @@ class App(ctk.CTk):
         """ Read latest telemetry metric """
         try:
             val = self.data_manager.get_telemetry(metric, "now")
-            #self.data_manager.write_log(self._format_log("DEBUG", f"DB read {metric} (now) -> {val!r}"))
             return val
         except Exception as e:
-            #self.data_manager.write_log(self._format_log("ERROR", f"DB read {metric} (now) failed: {e}"))
             raise
 
     def _sync_from_storage(self) -> None:
-        """ Load data into self.data """
-        updates = {}
+        """ Load data into self.data from database, Wi-Fi & flat settings """
+        updates: dict[str, Any] = {
+            "wifi_level": self._read_wifi_level(),
+            "cycle_pos": self._current_day_pos(),
+        }
+
         for metric, key in (("temp", "temp"), ("ph", "ph"), ("turbidity_percent", "turbidity")):
             value = self._read_metric(metric)
             if value is not None:
@@ -197,8 +211,55 @@ class App(ctk.CTk):
         if water_level is not None:
             updates["water_level"] = "OK" if bool(water_level) else "LOW"
 
-        if updates:
-            self.update_data(updates)
+        updates["culture_name"] = self.data_manager.read_setting("culture_name", default="--")
+
+        target_temp = self.data_manager.read_setting("environment.target_temp_c", "target_temp_c", "target_temp", default="--")
+        if target_temp != "--" and target_temp is not None:
+            try:
+                updates["target_temp"] = f"{float(target_temp):.1f}"
+            except ValueError:
+                updates["target_temp"] = str(target_temp)
+        else:
+            target_temp_100 = self.data_manager.read_setting("target_temp_100", default=None)
+            updates["target_temp"] = f"{float(target_temp_100)/100:.1f}" if target_temp_100 is not None else "--"
+
+        target_ph = self.data_manager.read_setting("environment.target_ph", "target_ph", default="--")
+        if target_ph != "--" and target_ph is not None:
+            try:
+                updates["target_ph"] = f"{float(target_ph):.1f}"
+            except ValueError:
+                updates["target_ph"] = str(target_ph)
+        else:
+            target_ph_10 = self.data_manager.read_setting("target_ph_10", default=None)
+            updates["target_ph"] = f"{float(target_ph_10)/10:.1f}" if target_ph_10 is not None else "--"
+
+        days_until = self.data_manager.read_setting("days_until_harvest", default="--d --h")
+        if days_until is not None:
+            updates["days_until_harvest"] = str(days_until)
+
+        hours_active = self.data_manager.read_setting("daycycle.hours_active", "hours_active", default=None)
+        if hours_active is not None and hours_active != "-":
+            try:
+                updates["day_fraction"] = max(0.05, min(0.95, float(hours_active) / 24.0))
+            except ValueError:
+                pass
+
+        aeration_day = self.data_manager.read_setting("pwm.aeration_force_pct", "aeration_force", "aeration_force_pct", "aeration_day", default="--")
+        updates["aeration_day"] = str(aeration_day)
+
+        aeration_night = self.data_manager.read_setting("daycycle.aeration_force_night_pct", "aeration_force_n", "aeration_force_night_pct", "aeration_night", default="--")
+        updates["aeration_night"] = str(aeration_night)
+
+        light_top = self.data_manager.read_setting("pwm.lu_brightness_pct", "lu_brightness", "lu_brightness_pct", "light_top", default="--")
+        updates["light_top"] = str(light_top)
+
+        light_side = self.data_manager.read_setting("pwm.ls_brightness_pct", "ls_brightness", "ls_brightness_pct", "light_side", default="--")
+        updates["light_side"] = str(light_side)
+
+        light_bottom = self.data_manager.read_setting("pwm.lb_brightness_pct", "lb_brightness", "lb_brightness_pct", "light_bottom", default="--")
+        updates["light_bottom"] = str(light_bottom)
+
+        self.update_data(updates)
 
     def _storage_tick(self) -> None:
         """ DB refresh """
@@ -224,10 +285,10 @@ class App(ctk.CTk):
         return label
 
     def _metric(self, parent: Any, row: int, col: int, caption: str, key: str, unit: str,
-                size: int = 15) -> None:
+                size: int = 15, padx: int = 18) -> None:
         """ One 'caption ........ value unit' """
         line = ctk.CTkFrame(parent, fg_color="transparent")
-        line.grid(row=row, column=col, sticky="ew", padx=18)
+        line.grid(row=row, column=col, sticky="ew", padx=padx)
         line.grid_columnconfigure(0, weight=1)
         self._lbl(line, caption, size=size, color=C_MUTED).grid(row=0, column=0, sticky="sw")
         self._lbl(line, key=key, size=size, style="bold").grid(row=0, column=1, sticky="se")
@@ -287,8 +348,9 @@ class App(ctk.CTk):
                     self.gui_command_buffer.task_done()
 
             clock = datetime.now().strftime(CLOCK_FORMAT)
-            if clock != self.data["clock"]:
-                self.update_data({"clock": clock})
+            day_pos = self._current_day_pos()
+            if clock != self.data["clock"] or abs(day_pos - float(self.data["cycle_pos"])) > 1e-4:
+                self.update_data({"clock": clock, "cycle_pos": day_pos})
         finally:
             self.after(150, self._poll_commands)
 
@@ -375,15 +437,28 @@ class App(ctk.CTk):
         left = ctk.CTkFrame(hero, fg_color="transparent")
         left.grid(row=0, column=0, sticky="w", padx=(24, 8))
         self._lbl(left, key="greeting", size=17, style="bold").pack(anchor="w")
-        self._lbl(left, "Culture well-being", size=12, color=C_MUTED).pack(anchor="w", pady=(10, 0))
-        self._lbl(left, key="well_being", size=38, style="bold", color=C_ACCENT).pack(anchor="w")
+
+        wb_row = ctk.CTkFrame(left, fg_color="transparent")
+        wb_row.pack(anchor="w", pady=(6, 4))
+        self._lbl(wb_row, "Culture well-being", size=20, style="bold", color=C_TEXT).pack(side="left", anchor="s", pady=(0, 4))
+        self._lbl(wb_row, key="well_being", size=34, style="bold", color=C_ACCENT).pack(side="left", padx=(10, 0))
+
         days = ctk.CTkFrame(left, fg_color="transparent")
         days.pack(anchor="w")
         self._lbl(days, "Days until harvest", size=14, color=C_MUTED).pack(side="left")
         self._lbl(days, key="days_until_harvest", size=14, style="bold").pack(side="left", padx=(6, 2))
         self._lbl(days, "d.", size=14, color=C_MUTED).pack(side="left")
-        self._lbl(left, key="culture_name", size=12, style="italic", color=C_ACCENT,
-                  fg_color=C_CARD_ALT, corner_radius=12, pady=3).pack(anchor="w", pady=(12, 0))
+
+        culture_box = ctk.CTkFrame(left, fg_color="transparent")
+        culture_box.pack(anchor="w", pady=(12, 0))
+        ctk.CTkButton(
+            culture_box, text="Change Culture", width=104, height=22, corner_radius=11,
+            font=self._font(10, "bold"), text_color=C_ACCENT, fg_color="transparent",
+            hover_color=C_CARD_ALT, border_width=1, border_color=C_ACCENT_DIM,
+            command=lambda: self.system_queue.put(("ui_event", {"event": "change_culture"})),
+        ).pack(side="left", padx=(0, 10))
+        self._lbl(culture_box, key="culture_name", size=12, style="italic", color=C_ACCENT,
+                  fg_color=C_CARD_ALT, corner_radius=12, pady=3).pack(side="left")
 
         right = ctk.CTkFrame(hero, fg_color="transparent")
         right.grid(row=0, column=1, sticky="nsew", padx=(8, 20), pady=14)
@@ -454,22 +529,28 @@ class App(ctk.CTk):
         b_right = ctk.CTkFrame(bottom, fg_color="transparent")
         b_right.grid(row=0, column=1, sticky="nsew", padx=(GAP // 2, 0))
         b_right.grid_columnconfigure(0, weight=1)
-        b_right.grid_rowconfigure(1, weight=1)
-        ctk.CTkButton(
-            b_right, text="Change culture", width=170, height=34, corner_radius=17,
-            font=self._font(13, "bold"), text_color=C_ACCENT, fg_color="transparent",
-            hover_color=C_CARD_ALT, border_width=1, border_color=C_ACCENT,
-            command=lambda: self.system_queue.put(("ui_event", {"event": "change_culture"})),
-        ).grid(row=0, column=0, sticky="e", pady=(0, GAP))
+        b_right.grid_rowconfigure(0, weight=2, uniform="right_stack")
+        b_right.grid_rowconfigure(1, weight=3, uniform="right_stack")
 
-        matrix = card(b_right)
-        matrix.grid(row=1, column=0, sticky="nsew")
-        matrix.grid_columnconfigure((0, 2), weight=1, uniform="stats")
-        matrix.grid_rowconfigure((0, 1, 2), weight=1, uniform="stats_rows")
-        ctk.CTkFrame(matrix, width=1, fg_color=C_BORDER).grid(row=0, column=1, rowspan=3, sticky="ns", pady=14)
-        for col, items in zip((0, 2), STATS):
-            for row, (caption, key, unit) in enumerate(items):
-                self._metric(matrix, row, col, caption, key, unit)
+        aeration_card = card(b_right)
+        aeration_card.grid(row=0, column=0, sticky="nsew", pady=(0, GAP // 2))
+        aeration_card.grid_columnconfigure(0, weight=1)
+        aeration_card.grid_rowconfigure((1, 2), weight=1, uniform="home_aer_rows")
+        self._lbl(aeration_card, "AERATION", size=10, style="bold", color=C_MUTED).grid(
+            row=0, column=0, sticky="w", padx=18, pady=(10, 2)
+        )
+        for idx, (caption, key, unit) in enumerate(AERATION_ITEMS, start=1):
+            self._metric(aeration_card, idx, 0, caption, key, unit, size=14)
+
+        lights_card = card(b_right)
+        lights_card.grid(row=1, column=0, sticky="nsew", pady=(GAP // 2, 0))
+        lights_card.grid_columnconfigure(0, weight=1)
+        lights_card.grid_rowconfigure((1, 2, 3), weight=1, uniform="home_lgt_rows")
+        self._lbl(lights_card, "LIGHTS", size=10, style="bold", color=C_MUTED).grid(
+            row=0, column=0, sticky="w", padx=18, pady=(10, 2)
+        )
+        for idx, (caption, key, unit) in enumerate(LIGHT_ITEMS, start=1):
+            self._metric(lights_card, idx, 0, caption, key, unit, size=14)
 
         self._draw_canvases()
 
@@ -534,8 +615,9 @@ class App(ctk.CTk):
         readings.grid_propagate(False)
         readings.grid_columnconfigure(0, weight=1)
         for i, (caption, key, unit) in enumerate(READINGS):
+            readings.grid_rowconfigure(i * 2, weight=1)
             line = ctk.CTkFrame(readings, fg_color="transparent")
-            line.grid(row=i * 2, column=0, sticky="ew", padx=18, pady=(3, 1))
+            line.grid(row=i * 2, column=0, sticky="ew", padx=18, pady=(2, 1))
             line.grid_columnconfigure(0, weight=1)
             labels = ctk.CTkFrame(line, fg_color="transparent")
             labels.grid(row=0, column=0, sticky="w")
@@ -554,22 +636,24 @@ class App(ctk.CTk):
         aeration.grid(row=0, column=1, sticky="nsew", padx=GAP // 2)
         aeration.grid_propagate(False)
         aeration.grid_columnconfigure(0, weight=1)
-        self._lbl(aeration, "AERATION", size=10, color=C_MUTED).grid(
-            row=0, column=0, sticky="w", padx=14, pady=(10, 4))
+        aeration.grid_rowconfigure((1, 2), weight=1, uniform="tel_aer_rows")
+        self._lbl(aeration, "AERATION", size=10, style="bold", color=C_MUTED).grid(
+            row=0, column=0, sticky="w", padx=14, pady=(10, 2))
         for i, (caption, key) in enumerate((("Day", "aeration_day"), ("Night", "aeration_night")), start=1):
-            self._metric(aeration, i, 0, caption, key, "%", size=13)
+            self._metric(aeration, i, 0, caption, key, "%", size=13, padx=14)
 
         lights = card(metrics)
         lights.configure(height=132)
         lights.grid(row=0, column=2, sticky="nsew", padx=(GAP // 2, 0))
         lights.grid_propagate(False)
         lights.grid_columnconfigure(0, weight=1)
-        self._lbl(lights, "LIGHTS", size=10, color=C_MUTED).grid(
-            row=0, column=0, sticky="w", padx=14, pady=(10, 4))
+        lights.grid_rowconfigure((1, 2, 3), weight=1, uniform="tel_lgt_rows")
+        self._lbl(lights, "LIGHTS", size=10, style="bold", color=C_MUTED).grid(
+            row=0, column=0, sticky="w", padx=14, pady=(10, 2))
         for i, (caption, key) in enumerate((("Upper light", "light_top"),
                                             ("Side light", "light_side"),
                                             ("Bottom light", "light_bottom")), start=1):
-            self._metric(lights, i, 0, caption, key, "%", size=13)
+            self._metric(lights, i, 0, caption, key, "%", size=13, padx=14)
 
         harvest_bar = card(body, R_HERO, C_CARD_ALT)
         harvest_bar.grid(row=2, column=0, sticky="ew", pady=(0, GAP))
@@ -665,7 +749,7 @@ class App(ctk.CTk):
                 fg_color=C_CARD_ALT, border_color=C_BORDER, text_color=C_TEXT,
             )
             cur_val = self.data.get(key, "")
-            if cur_val not in ("", "--"):
+            if cur_val not in ("", "--", "-", None):
                 ent.insert(0, str(cur_val))
             ent.grid(row=idx, column=1, sticky="ew", padx=20, pady=8)
             entries[key] = ent
@@ -730,13 +814,13 @@ class App(ctk.CTk):
 
     # === TELEMETRY PROCESSING === #
     def _warn_once(self, text: str, log_type: str = "WARN") -> None:
-        """ Log a message only the first time it occurs, so periodic reads cannot flood the log """
+        """ Log a message only the first time """
         if text not in self._warned:
             self._warned.add(text)
             self.log(text, log_type)
 
     def _tel_read(self, metric: str, period: str = "now") -> float | None:
-        """ Numeric telemetry value or None; failures are logged once (unlike _read_metric, no DEBUG spam) """
+        """ Numeric telemetry value """
         try:
             value = self.data_manager.get_telemetry(metric, period)
             return None if value is None else float(value)
@@ -745,22 +829,34 @@ class App(ctk.CTk):
             return None
 
     def _series(self, metric: str, span: str, seconds: int) -> list[tuple[float, float]]:
-        """ (unix_ts, value) points for the last `span`: DataManager.get_series() if it exists,
-        otherwise the samples collected in memory while this page was open """
-        fetch = getattr(self.data_manager, "get_series", None)
-        if callable(fetch):
-            try:
-                return [(float(t), float(v)) for t, v in fetch(metric, span)]
-            except Exception as e:
-                self._warn_once(f"get_series({metric!r}, {span!r}) failed: {e}", "ERROR")
-        else:
-            self._warn_once("DataManager has no get_series(): charts show only samples of this session")
-        cutoff = datetime.now().timestamp() - seconds
-        return [(t, v) for t, v in self.samples.get(metric, ()) if t >= cutoff]
+        """ """
+        now_ts = datetime.now().timestamp()
+        cutoff = now_ts - seconds
+        points_by_ts: dict[float, float] = {}
+
+        try:
+            history = self.data_manager.get_telemetry(metric, "last_week")
+            if isinstance(history, list) and history:
+                span_window = min(seconds, 7 * 86400)
+                step = span_window / max(len(history), 1)
+                start_ts = now_ts - span_window
+                for idx, val in enumerate(history):
+                    if val is None:
+                        continue
+                    ts = start_ts + idx * step
+                    if ts >= cutoff:
+                        points_by_ts[ts] = float(val)
+        except Exception as e:
+            self._warn_once(f"History read for {metric} failed: {e}", "ERROR")
+
+        for ts, val in self.samples.get(metric, ()):
+            if ts >= cutoff:
+                points_by_ts[ts] = float(val)
+
+        return sorted(points_by_ts.items(), key=lambda item: item[0])
 
     def _tel_tick(self, n: int = 0) -> None:
-        """ Telemetry refresh loop: live values every tick, trends and charts every TEL_SLOW_EVERY ticks.
-        It stops by itself as soon as another page is shown. """
+        """ Telemetry refresh loop """
         self._tel_job = None
         if self._page != "telemetry" or "tel_root" not in self.refs:
             return
@@ -776,7 +872,7 @@ class App(ctk.CTk):
             self._tel_job = self.after(TEL_REFRESH_MS, lambda: self._tel_tick(n + 1))
 
     def _tel_update_live(self) -> None:
-        """ Machine state, uptime, chips, chart headers and the reactor schematic; records chart samples """
+        """ Update all """
         state, uptime = self._tel_read("state_code"), self._tel_read("uptime_sec")
         pos, day = float(self.data["cycle_pos"]) % 1.0, float(self.data["day_fraction"])
         wifi_ok = int(self.data["wifi_level"]) > 0
@@ -801,7 +897,7 @@ class App(ctk.CTk):
         self._draw_reactor()
 
     def _tel_update_trends(self) -> None:
-        """ Day/week tiles: change of a metric now vs the reference period """
+        """ Day/week tiles """
         for rng, ref_period in TREND_ROWS:
             for _caption, metric, unit, dec, relative in TREND_COLS:
                 now, ref = self._tel_read(metric), self._tel_read(metric, ref_period)
@@ -816,7 +912,7 @@ class App(ctk.CTk):
 
     # === DEVICE & CHARTS === #
     def _draw_reactor(self) -> None:
-        """ Bioreactor schematic: light strips glow with their intensity, liquid level follows WL """
+        """ Bioreactor schematic """
         cv = self.refs.get("reactor_canvas")
         if cv is None:
             return
@@ -840,7 +936,7 @@ class App(ctk.CTk):
             cv.create_line(x, 24, x, 124, fill=glow("light_side"), width=4, capstyle="round")
 
     def _chart_card(self, parent: Any, row: int, metric: str, title: str, color: str) -> None:
-        """ Titled chart card with the D/W/M range selector on the right """
+        """ Titled chart card """
         box = card(parent)
         box.grid(row=row, column=0, sticky="ew", pady=(0, GAP))
         box.grid_columnconfigure(0, weight=1)
@@ -869,7 +965,7 @@ class App(ctk.CTk):
         self._chart_buttons(metric)
 
     def _chart_buttons(self, metric: str) -> None:
-        """ Highlight the active range button of a chart """
+        """ Highlight the active button """
         active = self.chart_range.get(metric, "D")
         for label in CHART_SPANS:
             on = label == active
@@ -883,13 +979,13 @@ class App(ctk.CTk):
         self._chart_load(metric)
 
     def _chart_load(self, metric: str) -> None:
-        """ Fetch the series for the selected range and redraw """
+        """ Fetch data and redraw """
         span, seconds = CHART_SPANS[self.chart_range.get(metric, "D")]
         self.chart_cache[metric] = self._series(metric, span, seconds)
         self._draw_chart(metric)
 
     def _draw_chart(self, metric: str) -> None:
-        """ Area line chart of chart_cache[metric] over the selected range """
+        """ Chart itself """
         cv = self.refs.get(f"chart_{metric}")
         if cv is None:
             return

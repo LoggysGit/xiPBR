@@ -65,12 +65,32 @@ class DataManager:
             return {}
 
     def get_settings(self, key: str, default: Any = "-") -> Any:
-        """ Returns setting value by key from SETTINGS_FILE_PATH """
+        """ Returns setting value by key """
         settings = self._load_settings_dict()
         return settings.get(key, default)
+    
+    def read_setting(self, *keys: str, default: Any = "--") -> Any:
+        """ Read setting by path or flat key """
+        for key in keys:
+            if "." in key:
+                parts = key.split(".")
+                cur: Any = self.get_settings(parts[0], None)
+                if isinstance(cur, dict):
+                    for part in parts[1:]:
+                        if isinstance(cur, dict) and part in cur:
+                            cur = cur[part]
+                        else:
+                            cur = None
+                            break
+                    if cur is not None:
+                        return cur
+            val = self.get_settings(key, None)
+            if val is not None:
+                return val
+        return default
 
     def format_settings_packet(self, raw_settings: dict[str, Any] | None = None) -> dict[str, int]:
-        """ Formats settings dict into STM32 SettingsPacket integer fields """
+        """ Formats settings dict for sending """
         src = self._load_settings_dict() if raw_settings is None else raw_settings
 
         def pick(names: tuple[str, ...], fallback: Any) -> Any:
@@ -129,14 +149,14 @@ class DataManager:
         }
 
     def send_settings(self) -> dict[str, int]:
-        """ Reads SETTINGS_FILE_PATH, formats packet and pushes to system_queue """
+        """ Reads settings and formats packet """
         raw = self._load_settings_dict()
         packet = self.format_settings_packet(raw)
-        self.system_queue.put(("send_settings", packet))
+        self.system_queue.put(("UPDATE_SETTINGS", packet))
         return packet
 
     def write_log(self, log: str) -> None:
-        """ Writes log into data/logs.log file """
+        """ Writes log """
         DATA_DIR.mkdir(parents=True, exist_ok=True)
         ts_str = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime())
         line = f"[{ts_str}] {log.rstrip()}\n"
@@ -145,7 +165,7 @@ class DataManager:
         print(log)
 
     def save_telemetry(self, telemetry: Any) -> None:
-        """ Saves incoming telemetry data into data/telemetry.db file """
+        """ Saves incoming telemetry data """
         self._ensure_storage()
         ts = int(time.time())
 
@@ -240,3 +260,6 @@ class DataManager:
             return row[0] if row is not None else None
         finally:
             conn.close()
+
+    def get_wifi(self) -> int:
+        """ Returns wi-fi level signal """
