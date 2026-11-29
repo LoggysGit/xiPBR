@@ -1,5 +1,7 @@
 """ Data manager module """
 
+import json
+from pathlib import Path
 from queue import Queue
 import sqlite3
 import time
@@ -43,6 +45,95 @@ class DataManager:
         if isinstance(telemetry, dict):
             return telemetry.get(name, default)
         return getattr(telemetry, name, default)
+
+    def _settings_path(self) -> Path:
+        return Path(SETTINGS_FILE)
+
+    def _load_settings_dict(self) -> dict[str, Any]:
+        """ Loads flat settings dict """
+        path = self._settings_path()
+        if not path.exists():
+            return {}
+        try:
+            with path.open("r", encoding="utf-8") as f:
+                data = json.load(f)
+            return data if isinstance(data, dict) else {}
+        except Exception as e:
+            self.system_queue.put(
+                f"[APP] (DATA MANAGER | ERROR) Failed to read settings file {path}: {e}"
+            )
+            return {}
+
+    def get_settings(self, key: str, default: Any = "-") -> Any:
+        """ Returns setting value by key from SETTINGS_FILE_PATH """
+        settings = self._load_settings_dict()
+        return settings.get(key, default)
+
+    def format_settings_packet(self, raw_settings: dict[str, Any] | None = None) -> dict[str, int]:
+        """ Formats settings dict into STM32 SettingsPacket integer fields """
+        src = self._load_settings_dict() if raw_settings is None else raw_settings
+
+        def pick(names: tuple[str, ...], fallback: Any) -> Any:
+            for name in names:
+                if name in src and src[name] is not None:
+                    return src[name]
+            return fallback
+
+        target_temp_c = float(pick(("target_temp_100", "target_temp_c", "target_temp"), 0.0))
+        if "target_temp_100" in src and src["target_temp_100"] is not None:
+            target_temp_100 = int(float(src["target_temp_100"]))
+        else:
+            target_temp_100 = int(round(target_temp_c * 100))
+
+        if "target_ph_10" in src and src["target_ph_10"] is not None:
+            target_ph_10 = int(float(src["target_ph_10"]))
+        else:
+            target_ph_10 = int(round(float(pick(("target_ph",), 0.0)) * 10))
+
+        volume_ml = int(float(pick(("volume_ml",), 0)))
+        solution_heat_cap = float(pick(("solution_heat_cap",), 4.1))
+        harvest_amount_ml = int(float(pick(("harvest_amount_ml",), 0)))
+
+        aeration_force = int(float(pick(("aeration_force", "aeration_force_pct", "aeration_day"), 0)))
+        heater_max_force = int(float(pick(("heater_max_force", "heater_max_force_pct"), 0)))
+        lb_brightness = int(float(pick(("lb_brightness", "lb_brightness_pct", "light_bottom"), 0)))
+        ls_brightness = int(float(pick(("ls_brightness", "ls_brightness_pct", "light_side"), 0)))
+        lu_brightness = int(float(pick(("lu_brightness", "lu_brightness_pct", "light_top"), 0)))
+
+        hours_active = int(float(pick(("hours_active",), 0)))
+        light_fade_sec = int(float(pick(("light_fade_sec",), 0)))
+        heater_fade_sec = int(float(pick(("heater_fade_sec",), 0)))
+        aeration_force_n = int(float(pick(("aeration_force_n", "aeration_force_night_pct", "aeration_night"), 0)))
+
+        heat_cap_val = (
+            int(round(solution_heat_cap * 100))
+            if isinstance(solution_heat_cap, float) and not solution_heat_cap.is_integer()
+            else int(solution_heat_cap)
+        )
+
+        return {
+            "target_temp_100": max(0, min(65535, target_temp_100)),
+            "target_ph_10": max(0, min(255, target_ph_10)),
+            "volume_ml": max(0, min(65535, volume_ml)),
+            "solution_heat_cap": max(0, min(65535, heat_cap_val)),
+            "harvest_amount_ml": max(0, min(65535, harvest_amount_ml)),
+            "aeration_force": max(0, min(100, aeration_force)),
+            "heater_max_force": max(0, min(100, heater_max_force)),
+            "lb_brightness": max(0, min(100, lb_brightness)),
+            "ls_brightness": max(0, min(100, ls_brightness)),
+            "lu_brightness": max(0, min(100, lu_brightness)),
+            "hours_active": max(0, min(24, hours_active)),
+            "light_fade_sec": max(0, min(255, light_fade_sec)),
+            "heater_fade_sec": max(0, min(255, heater_fade_sec)),
+            "aeration_force_n": max(0, min(65535, aeration_force_n)),
+        }
+
+    def send_settings(self) -> dict[str, int]:
+        """ Reads SETTINGS_FILE_PATH, formats packet and pushes to system_queue """
+        raw = self._load_settings_dict()
+        packet = self.format_settings_packet(raw)
+        self.system_queue.put(("send_settings", packet))
+        return packet
 
     def write_log(self, log: str) -> None:
         """ Writes log into data/logs.log file """

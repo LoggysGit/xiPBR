@@ -7,6 +7,7 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 DATA_DIR = BASE_DIR / "data"
 LOG_FILE = DATA_DIR / "logs.log"
 DB_FILE = DATA_DIR / "telemetry.db"
+SETTINGS_FILE = DATA_DIR / "settings.json"
 
 # UI Configuration
 WINDOW_W, WINDOW_H = 1024, 472
@@ -41,3 +42,5 @@ ALLOWED_TELEMETRY_COLUMNS = {
     "uptime_sec",
     "state_code",
 }
+TEL_REFRESH_MS = 2000
+TEL_SLOW_EVERY = 15 

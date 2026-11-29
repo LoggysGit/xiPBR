@@ -10,28 +10,46 @@ from typing import Any
 
 import customtkinter as ctk
 
-from .config import *
+from .config import (
+    CLOCK_FORMAT, CONSOLE_CHARS, CONSOLE_HISTORY, CONSOLE_LINES, CONSOLE_PROMPT,
+    CYCLE_SIZE, C_ACCENT, C_ACCENT_DIM, C_BG, C_BORDER, C_CARD, C_CARD_ALT,
+    C_DAY, C_MOON, C_MUTED, C_NIGHT, C_SIDEBAR, C_TEXT, GAP, MONO_FONTS,
+    RING_W, R_CARD, R_HERO, R_TILE, SANS_FONTS, TEL_REFRESH_MS,
+    TEL_SLOW_EVERY, WINDOW_H, WINDOW_W,
+)
 from .datamanager import DataManager
 
-STORAGE_REFRESH_MS = 2000   # how often the UI re-reads the latest values from the DB
-
-# Static captions
+# CONSTANTS #
 NAV = (("home", "◎"), ("telemetry", "≡"), ("console", ">_"), ("settings", "⚙"))
 TILES = (("TARGET TEMP", "target_temp", "°C"), ("TARGET pH", "target_ph", ""))
-READINGS = (("Current temperature", "temp", "°C"), ("Current pH", "ph", ""), ("Water level", "water_level", ""))
+READINGS = (("Current temperature", "temp", "°C"), ("Current pH", "ph", ""), ("Current turbidity", "turbidity", "%"))
 STATS = (
     (("Aeration (day)", "aeration_day", "%"), ("Aeration (night)", "aeration_night", "%")),
     (("Top Light", "light_top", "%"), ("Side Light", "light_side", "%"), ("Bottom Light", "light_bottom", "%")),
 )
-TELEMETRY_METRICS = ("temp", "ph", "turbidity_percent", "water_level_ok", "uptime_sec", "state_code")
-TELEMETRY_RANGES = ("now", "week_ago", "month_ago", "last_week", "last_month")
 
+MACHINE_STATES: dict[int, str] = {}
+TREND_ROWS = (("day", "day_ago"), ("week", "week_ago"))
+TREND_COLS = (
+    ("temp", "temp", "°", 1, False),
+    ("pH", "ph", "", 2, False),
+    ("grow", "turbidity_percent", "%", 0, True),
+)
+CHARTS = (
+    ("temp", "Temperature", "°C", C_DAY, 1, 1.0),
+    ("ph", "pH", "", C_NIGHT, 2, 0.4),
+    ("turbidity_percent", "Growth (turbidity)", "%", C_ACCENT, 1, 5.0),
+)
+CHART_SPANS = {"D": ("day", 86400), "W": ("week", 604800), "M": ("month", 2592000)}
+CHART_H = 150
+REACTOR_W, REACTOR_H = 112, 148
 
+# EXTERNAL HELPERS #
 def card(parent: Any, radius: int = R_CARD, fg: str = C_CARD) -> ctk.CTkFrame:
     """ Rounded panel with a thin border """
     return ctk.CTkFrame(parent, corner_radius=radius, fg_color=fg, border_width=1, border_color=C_BORDER)
 
-
+# CLASS #
 class App(ctk.CTk):
     """ UI App """
 
@@ -56,15 +74,19 @@ class App(ctk.CTk):
         self.data: dict[str, Any] = self._initial_state()
         self.refs: dict[str, Any] = {}
         self.log_lines: deque[str] = deque(maxlen=CONSOLE_HISTORY)
+        self.samples: dict[str, deque[tuple[float, float]]] = {}
+        self.chart_range = {metric: "D" for metric, *_ in CHARTS}
+        self.chart_cache: dict[str, list[tuple[float, float]]] = {}
+        self._warned: set[str] = set()
+        self._tel_job = None
         self._page = "home"
         self._pages = {
-            "home": self.homePage,
-            "telemetry": self.telemetryPage,
-            "console": self.consolePage,
-            "settings": self.settingsPage,
+            "home": self.home_page,
+            "telemetry": self.telemetry_page,
+            "console": self.console_page,
+            "settings": self.settings_page,
         }
 
-        # Sidebar + content area
         self.grid_columnconfigure(1, weight=1)
         self.grid_rowconfigure(0, weight=1)
         sidebar = ctk.CTkFrame(self, width=64, corner_radius=0, fg_color=C_SIDEBAR)
@@ -94,18 +116,22 @@ class App(ctk.CTk):
         self.router("home")
         self._poll_commands()
 
-    # === HELPERS === #
     def _initial_state(self) -> dict[str, Any]:
         """ Initial UI state """
         return {
             "greeting": "",
             "well_being": "--",
-            "days_until_harvest": "--",
+            "days_until_harvest": "--d --h",
             "culture_name": "",
             "target_temp": "--",
             "target_ph": "--",
             "temp": "--",
             "ph": "--",
+            "turbidity": "--",
+            "updated_temp": "Updated: --",
+            "updated_ph": "Updated: --",
+            "updated_turbidity": "Updated: --",
+            "harvest_status": "GROWING",
             "water_level": "N/A",
             "aeration_day": "--",
             "aeration_night": "--",
@@ -118,12 +144,12 @@ class App(ctk.CTk):
             "cycle_pos": 0.0,
         }
 
-    def _fmt_log(self, log_type: str, msg: str) -> str:
-        """ Format log line strictly as [APP] (UI | <type>) <log> """
+    def _format_log(self, log_type: str, msg: str) -> str:
+        """ Format log line: [APP] (UI | <type>) <log> """
         return f"[APP] (UI | {log_type}) {msg}"
 
     def _resolve_log_path(self) -> Path | None:
-        """ Resolve log file path from DataManager or config defaults """
+        """ Resolve log file path """
         for attr in ("log_path", "log_file", "logs_path", "log_filepath"):
             val = getattr(self.data_manager, attr, None)
             if val:
@@ -136,7 +162,7 @@ class App(ctk.CTk):
         return default_path if default_path.exists() else None
 
     def _load_log_file(self) -> None:
-        """ Load existing log lines from the log file into console history at startup """
+        """ Load existing log lines """
         path = self._resolve_log_path()
         if path is None or not path.exists():
             return
@@ -147,45 +173,41 @@ class App(ctk.CTk):
                     if line:
                         self.log_lines.append(line)
         except Exception as e:
-            self.log_lines.append(self._fmt_log("ERROR", f"Failed to read log file {path}: {e}"))
+            self.log_lines.append(self._format_log("ERROR", f"Failed to read log file {path}: {e}"))
 
     def _read_metric(self, metric: str) -> Any:
-        """ Read latest telemetry metric via DataManager and log debug info """
+        """ Read latest telemetry metric """
         try:
             val = self.data_manager.get_telemetry(metric, "now")
-            self.data_manager.write_log(self._fmt_log("DEBUG", f"DB read {metric} (now) -> {val!r}"))
+            #self.data_manager.write_log(self._format_log("DEBUG", f"DB read {metric} (now) -> {val!r}"))
             return val
         except Exception as e:
-            self.data_manager.write_log(self._fmt_log("ERROR", f"DB read {metric} (now) failed: {e}"))
+            #self.data_manager.write_log(self._format_log("ERROR", f"DB read {metric} (now) failed: {e}"))
             raise
 
     def _sync_from_storage(self) -> None:
         """ Load data into self.data """
-        updates: dict[str, Any] = {}
+        updates = {}
+        for metric, key in (("temp", "temp"), ("ph", "ph"), ("turbidity_percent", "turbidity")):
+            value = self._read_metric(metric)
+            if value is not None:
+                updates[key] = f"{float(value):.1f}"
 
-        temp_val = self._read_metric("temp")
-        if temp_val is not None:
-            updates["temp"] = f"{float(temp_val):.1f}"
-
-        ph_val = self._read_metric("ph")
-        if ph_val is not None:
-            updates["ph"] = f"{float(ph_val):.1f}"
-
-        wl_val = self._read_metric("water_level_ok")
-        if wl_val is not None:
-            updates["water_level"] = "OK" if bool(wl_val) else "LOW"
+        water_level = self._read_metric("water_level_ok")
+        if water_level is not None:
+            updates["water_level"] = "OK" if bool(water_level) else "LOW"
 
         if updates:
             self.update_data(updates)
 
     def _storage_tick(self) -> None:
-        """ Periodic DB refresh """
+        """ DB refresh """
         try:
             self._sync_from_storage()
         except Exception as e:
-            self.data_manager.write_log(self._fmt_log("ERROR", f"Storage sync error: {e}"))
+            self.data_manager.write_log(self._format_log("ERROR", f"Storage sync error: {e}"))
         finally:
-            self.after(STORAGE_REFRESH_MS, self._storage_tick)
+            self.after(TEL_REFRESH_MS, self._storage_tick)
 
     def _font(self, size: int, style: str = "normal", mono: bool = False) -> tuple[str, int, str]:
         return (self._mono if mono else self._sans, size, style)
@@ -236,6 +258,7 @@ class App(ctk.CTk):
         frame.grid(row=0, column=0, sticky="nsew")
         self._pages[page](frame)
 
+    # === DATA & EVENTS === #
     def _poll_commands(self) -> None:
         """ Process GUI commands """
         try:
@@ -249,17 +272,16 @@ class App(ctk.CTk):
                     command, payload = item
                     match command:
 
-                        # Unknown command #
                         case _:
-                            self.data_manager.write_log(self._fmt_log("WARN", f"Unknown command: {command}"))
+                            self.data_manager.write_log(self._format_log("WARN", f"Unknown command: {command}"))
 
                 except ValueError:
                     self.data_manager.write_log(
-                        self._fmt_log("ERROR", f"Wrong command structure (CMD, PAYLOAD): {item}")
+                        self._format_log("ERROR", f"Wrong command structure (CMD, PAYLOAD): {item}")
                     )
 
                 except Exception as e:
-                    self.data_manager.write_log(self._fmt_log("ERROR", f"System thread error: {e}"))
+                    self.data_manager.write_log(self._format_log("ERROR", f"System thread error: {e}"))
 
                 finally:
                     self.gui_command_buffer.task_done()
@@ -283,7 +305,7 @@ class App(ctk.CTk):
 
     def log(self, text: str, log_type: str = "INFO") -> None:
         """ Append a line to log file and console history """
-        formatted = self._fmt_log(log_type, text)
+        formatted = self._format_log(log_type, text)
         self.data_manager.write_log(formatted)
         line = f"[{datetime.now():%H:%M:%S}] {formatted}"
         self.log_lines.append(line)
@@ -297,6 +319,7 @@ class App(ctk.CTk):
             box.see("end")
             box.configure(state="disabled")
 
+    # === DRAWING === #
     def _draw_canvases(self) -> None:
         """ Redraw the Wi-Fi icon and the day/night ring """
         wifi, ring = self.refs.get("wifi_canvas"), self.refs.get("cycle_canvas")
@@ -323,27 +346,26 @@ class App(ctk.CTk):
             ring.create_arc(*box, start=90, extent=-360 * day, style="arc", outline=C_DAY, width=RING_W)
             ring.create_arc(*box, start=90 - 360 * day, extent=-360 * (1 - day), style="arc",
                             outline=C_NIGHT, width=RING_W)
-            sx, sy = at(day / 2, r * 0.5)                      # sun
+            sx, sy = at(day / 2, r * 0.5)
             ring.create_oval(sx - 4, sy - 4, sx + 4, sy + 4, fill=C_DAY, outline="")
             for k in range(8):
                 a = math.radians(45 * k)
                 ring.create_line(sx + 7 * math.cos(a), sy + 7 * math.sin(a),
                                  sx + 10 * math.cos(a), sy + 10 * math.sin(a),
                                  fill=C_DAY, width=2, capstyle="round")
-            mx, my = at(day + (1 - day) / 2, r * 0.5)          # moon (disc minus a card-colored disc)
+            mx, my = at(day + (1 - day) / 2, r * 0.5)
             ring.create_oval(mx - 7, my - 7, mx + 7, my + 7, fill=C_MOON, outline="")
             ring.create_oval(mx - 3, my - 8, mx + 9, my + 4, fill=C_CARD, outline="")
-            px, py = at(pos, r)                                # current time marker
+            px, py = at(pos, r)
             ring.create_oval(px - 7, py - 7, px + 7, py + 7, fill=C_TEXT, outline=C_CARD, width=2)
 
     # === PAGES === #
-    def homePage(self, parent: ctk.CTkFrame) -> None:
+    def home_page(self, parent: ctk.CTkFrame) -> None:
         """ Home dashboard page """
         parent.grid_columnconfigure(0, weight=1)
         parent.grid_rowconfigure(0, weight=9, uniform="home")
         parent.grid_rowconfigure(1, weight=10, uniform="home")
 
-        # --- hero card ---
         hero = card(parent, R_HERO)
         hero.grid(row=0, column=0, sticky="nsew", pady=(0, GAP))
         hero.grid_columnconfigure(0, weight=11, uniform="hero")
@@ -396,7 +418,6 @@ class App(ctk.CTk):
                                                   highlightthickness=0, bg=C_CARD)
         self.refs["cycle_canvas"].grid(row=0, column=1, sticky="e")
 
-        # --- bottom ---
         bottom = ctk.CTkFrame(parent, fg_color="transparent")
         bottom.grid(row=1, column=0, sticky="nsew")
         bottom.grid_columnconfigure(0, weight=9, uniform="bottom")
@@ -452,40 +473,171 @@ class App(ctk.CTk):
 
         self._draw_canvases()
 
-    def telemetryPage(self, parent: ctk.CTkFrame) -> None:
-        """ Elaborated telemetry page placeholder """
+    def telemetry_page(self, parent: ctk.CTkFrame) -> None:
+        """ Telemetry page (Detailed info) """
         parent.grid_columnconfigure(0, weight=1)
         parent.grid_rowconfigure(0, weight=1)
+        body = ctk.CTkScrollableFrame(parent, fg_color="transparent", scrollbar_button_color=C_BORDER,
+                                      scrollbar_button_hover_color=C_ACCENT_DIM)
+        body.grid(row=0, column=0, sticky="nsew")
+        body.grid_columnconfigure(0, weight=1)
+        self.refs["tel_root"] = body
 
-        panel = card(parent)
-        panel.grid(row=0, column=0, sticky="nsew")
-        panel.grid_columnconfigure(0, weight=1)
-        panel.grid_rowconfigure(2, weight=1)
+        overview = ctk.CTkFrame(body, fg_color="transparent")
+        overview.grid(row=0, column=0, sticky="ew", pady=(0, GAP))
+        overview.grid_columnconfigure(0, weight=1)
+        overview.grid_columnconfigure(1, weight=0)
 
-        self._lbl(panel, "Telemetry", size=18, style="bold").grid(
-            row=0, column=0, sticky="w", padx=20, pady=(18, 4)
-        )
-        self._lbl(
-            panel,
-            "Telemetry charts and historical range view are in progress.",
-            size=13, color=C_MUTED,
-        ).grid(row=1, column=0, sticky="w", padx=20, pady=(0, 14))
+        info = ctk.CTkFrame(overview, fg_color="transparent")
+        info.grid(row=0, column=0, sticky="nsew", padx=(4, GAP))
+        info.grid_columnconfigure(0, weight=1)
 
-        placeholder = card(panel, R_TILE, C_CARD_ALT)
-        placeholder.grid(row=2, column=0, sticky="nsew", padx=20, pady=(0, 20))
-        placeholder.grid_columnconfigure(0, weight=1)
-        placeholder.grid_rowconfigure(0, weight=1)
+        heading = ctk.CTkFrame(info, fg_color="transparent")
+        heading.grid(row=0, column=0, sticky="ew")
+        self._lbl(heading, "CULTURE WELL-BEING", size=21, style="bold", color=C_TEXT).pack(side="left")
+        self._lbl(heading, key="well_being", size=25, style="bold", color=C_ACCENT).pack(side="left", padx=(10, 2))
+        self._lbl(heading, "%", size=15, color=C_MUTED).pack(side="left", anchor="s", pady=(0, 4))
 
-        metrics_preview = ", ".join(TELEMETRY_METRICS)
-        ranges_preview = ", ".join(TELEMETRY_RANGES)
-        self._lbl(
-            placeholder,
-            f"Placeholder — metrics: {metrics_preview}\nranges: {ranges_preview}",
-            size=12, mono=True, color=C_MUTED, justify="center",
-        ).grid(row=0, column=0, padx=16, pady=16)
+        self._lbl(info, key="culture_name", size=13, style="italic", color=C_ACCENT).grid(
+            row=1, column=0, sticky="w", pady=(0, 3))
 
-    def settingsPage(self, parent: ctk.CTkFrame) -> None:
-        """ Settings page dispatching changes to system_queue """
+        machine = ctk.CTkFrame(info, fg_color="transparent")
+        machine.grid(row=2, column=0, sticky="w", pady=(0, 8))
+        self._lbl(machine, "Machine state:", size=12, color=C_MUTED).pack(side="left")
+        self._lbl(machine, key="machine_state", size=13, style="bold").pack(side="left", padx=(8, 0))
+
+        chips = card(info, R_TILE, C_CARD_ALT)
+        chips.grid(row=3, column=0, sticky="w")
+        for i, (caption, key) in enumerate((("Water level", "water_level"), ("Mode", "mode"))):
+            if i:
+                ctk.CTkFrame(chips, width=1, height=20, fg_color=C_BORDER).pack(side="left", pady=5)
+            item = ctk.CTkFrame(chips, fg_color="transparent")
+            item.pack(side="left", padx=12, pady=6)
+            self._lbl(item, f"{caption}:", size=12, color=C_MUTED).pack(side="left")
+            self._lbl(item, key=key, size=13, style="bold").pack(side="left", padx=(5, 0))
+
+        reactor = card(overview, R_CARD)
+        reactor.grid(row=0, column=1, sticky="ne", padx=(0, 4))
+        self.refs["reactor_canvas"] = ctk.CTkCanvas(
+            reactor, width=REACTOR_W, height=REACTOR_H, highlightthickness=0, bg=C_CARD)
+        self.refs["reactor_canvas"].grid(row=0, column=0, padx=10, pady=8)
+
+        metrics = ctk.CTkFrame(body, fg_color="transparent")
+        metrics.grid(row=1, column=0, sticky="ew", pady=(0, GAP))
+        for col, weight in enumerate((5, 2, 4)):
+            metrics.grid_columnconfigure(col, weight=weight, uniform="overview_metrics")
+        metrics.grid_rowconfigure(0, weight=1)
+
+        readings = card(metrics)
+        readings.configure(height=132)
+        readings.grid(row=0, column=0, sticky="nsew", padx=(0, GAP // 2))
+        readings.grid_propagate(False)
+        readings.grid_columnconfigure(0, weight=1)
+        for i, (caption, key, unit) in enumerate(READINGS):
+            line = ctk.CTkFrame(readings, fg_color="transparent")
+            line.grid(row=i * 2, column=0, sticky="ew", padx=18, pady=(3, 1))
+            line.grid_columnconfigure(0, weight=1)
+            labels = ctk.CTkFrame(line, fg_color="transparent")
+            labels.grid(row=0, column=0, sticky="w")
+            self._lbl(labels, caption, size=13, color=C_MUTED).pack(anchor="w")
+            self._lbl(labels, key=f"updated_{key}", size=9, color=C_MUTED).pack(anchor="w")
+            self._lbl(line, key=key, size=13, style="bold").grid(row=0, column=1, sticky="e")
+            if unit:
+                self._lbl(line, unit, size=11, color=C_MUTED, width=34, anchor="w").grid(
+                    row=0, column=2, sticky="w", padx=(3, 0))
+            if i < len(READINGS) - 1:
+                ctk.CTkFrame(readings, height=1, fg_color=C_BORDER).grid(
+                    row=i * 2 + 1, column=0, sticky="ew", padx=18, pady=1)
+
+        aeration = card(metrics)
+        aeration.configure(height=132)
+        aeration.grid(row=0, column=1, sticky="nsew", padx=GAP // 2)
+        aeration.grid_propagate(False)
+        aeration.grid_columnconfigure(0, weight=1)
+        self._lbl(aeration, "AERATION", size=10, color=C_MUTED).grid(
+            row=0, column=0, sticky="w", padx=14, pady=(10, 4))
+        for i, (caption, key) in enumerate((("Day", "aeration_day"), ("Night", "aeration_night")), start=1):
+            self._metric(aeration, i, 0, caption, key, "%", size=13)
+
+        lights = card(metrics)
+        lights.configure(height=132)
+        lights.grid(row=0, column=2, sticky="nsew", padx=(GAP // 2, 0))
+        lights.grid_propagate(False)
+        lights.grid_columnconfigure(0, weight=1)
+        self._lbl(lights, "LIGHTS", size=10, color=C_MUTED).grid(
+            row=0, column=0, sticky="w", padx=14, pady=(10, 4))
+        for i, (caption, key) in enumerate((("Upper light", "light_top"),
+                                            ("Side light", "light_side"),
+                                            ("Bottom light", "light_bottom")), start=1):
+            self._metric(lights, i, 0, caption, key, "%", size=13)
+
+        harvest_bar = card(body, R_HERO, C_CARD_ALT)
+        harvest_bar.grid(row=2, column=0, sticky="ew", pady=(0, GAP))
+        harvest_bar.grid_columnconfigure(0, weight=1)
+        harvest_info = ctk.CTkFrame(harvest_bar, fg_color="transparent")
+        harvest_info.grid(row=0, column=0, sticky="w", padx=18, pady=10)
+        countdown = ctk.CTkFrame(harvest_info, fg_color="transparent")
+        countdown.pack(anchor="w")
+        self._lbl(countdown, "Time until harvest:", size=15, color=C_TEXT).pack(side="left")
+        self._lbl(countdown, key="days_until_harvest", size=16, style="bold", color=C_ACCENT).pack(
+            side="left", padx=(8, 0))
+        self._lbl(harvest_info, key="harvest_status", size=12, style="bold", color=C_MUTED).pack(
+            anchor="w", pady=(3, 0))
+
+        harvest = ctk.CTkButton(
+            harvest_bar, text="HARVEST", width=140, height=54, corner_radius=R_CARD,
+            font=self._font(14, "bold"), text_color=C_ACCENT, fg_color=C_CARD,
+            hover_color=C_BORDER, border_width=1, border_color=C_ACCENT_DIM)
+        harvest.grid(row=0, column=1, sticky="e", padx=16, pady=8)
+        pending: list[str] = []
+
+        def reset() -> None:
+            pending.clear()
+            if harvest.winfo_exists():
+                harvest.configure(text="HARVEST", text_color=C_ACCENT, border_color=C_ACCENT_DIM)
+
+        def on_harvest() -> None:
+            if not pending:
+                harvest.configure(text="CONFIRM?", text_color=C_DAY, border_color=C_DAY)
+                pending.append(self.after(3000, reset))
+            else:
+                self.after_cancel(pending[0])
+                reset()
+                self.log("Harvest requested")
+                self.system_queue.put(("ui_event", {"event": "harvest"}))
+
+        harvest.configure(command=on_harvest)
+
+        trends = ctk.CTkFrame(body, fg_color="transparent")
+        trends.grid(row=3, column=0, sticky="ew", pady=(0, GAP))
+        trends.grid_columnconfigure((0, 1, 2), weight=1, uniform="trend")
+        for r, (rng, _ref) in enumerate(TREND_ROWS):
+            for c, (caption, metric, _unit, _dec, _rel) in enumerate(TREND_COLS):
+                tile = card(trends, R_TILE, C_CARD_ALT)
+                tile.grid(row=r, column=c, sticky="ew", pady=(0, GAP // 2) if r == 0 else 0,
+                          padx=(0 if c == 0 else GAP // 2, 0 if c == 2 else GAP // 2))
+                tile.grid_columnconfigure(1, weight=1)
+                names = ctk.CTkFrame(tile, fg_color="transparent")
+                names.grid(row=0, column=0, sticky="w", padx=(14, 8), pady=8)
+                self._lbl(names, rng.upper(), size=9, color=C_MUTED).pack(anchor="w")
+                self._lbl(names, caption, size=13, color=C_MUTED).pack(anchor="w")
+                nums = ctk.CTkFrame(tile, fg_color="transparent")
+                nums.grid(row=0, column=1, sticky="e", padx=(8, 14))
+                self.refs[f"tv_{rng}_{metric}"] = self._lbl(nums, "--", size=22, style="bold")
+                self.refs[f"tv_{rng}_{metric}"].pack(side="left")
+                self.refs[f"ta_{rng}_{metric}"] = self._lbl(nums, "–", size=18, style="bold", color=C_MUTED)
+                self.refs[f"ta_{rng}_{metric}"].pack(side="left", padx=(6, 0))
+
+        for i, (metric, title, _unit, color, _dec, _span) in enumerate(CHARTS):
+            self._chart_card(body, 4 + i, metric, title, color)
+
+        if self._tel_job is not None:
+            self.after_cancel(self._tel_job)
+            self._tel_job = None
+        self._tel_tick()
+
+    def settings_page(self, parent: ctk.CTkFrame) -> None:
+        """ Settings page """
         parent.grid_columnconfigure(0, weight=1)
         panel = card(parent)
         panel.grid(row=0, column=0, sticky="nsew")
@@ -564,7 +716,7 @@ class App(ctk.CTk):
             command=apply_settings,
         ).grid(row=len(fields) + 2, column=1, sticky="e", padx=20, pady=(10, 20))
 
-    def consolePage(self, parent: ctk.CTkFrame) -> None:
+    def console_page(self, parent: ctk.CTkFrame) -> None:
         """ Console page """
         parent.grid_columnconfigure(0, weight=1)
         parent.grid_rowconfigure(0, weight=1)
@@ -575,3 +727,228 @@ class App(ctk.CTk):
         box.see("end")
         box.configure(state="disabled")
         self.refs["console_box"] = box
+
+    # === TELEMETRY PROCESSING === #
+    def _warn_once(self, text: str, log_type: str = "WARN") -> None:
+        """ Log a message only the first time it occurs, so periodic reads cannot flood the log """
+        if text not in self._warned:
+            self._warned.add(text)
+            self.log(text, log_type)
+
+    def _tel_read(self, metric: str, period: str = "now") -> float | None:
+        """ Numeric telemetry value or None; failures are logged once (unlike _read_metric, no DEBUG spam) """
+        try:
+            value = self.data_manager.get_telemetry(metric, period)
+            return None if value is None else float(value)
+        except Exception as e:
+            self._warn_once(f"Telemetry {metric}/{period} unavailable: {e}")
+            return None
+
+    def _series(self, metric: str, span: str, seconds: int) -> list[tuple[float, float]]:
+        """ (unix_ts, value) points for the last `span`: DataManager.get_series() if it exists,
+        otherwise the samples collected in memory while this page was open """
+        fetch = getattr(self.data_manager, "get_series", None)
+        if callable(fetch):
+            try:
+                return [(float(t), float(v)) for t, v in fetch(metric, span)]
+            except Exception as e:
+                self._warn_once(f"get_series({metric!r}, {span!r}) failed: {e}", "ERROR")
+        else:
+            self._warn_once("DataManager has no get_series(): charts show only samples of this session")
+        cutoff = datetime.now().timestamp() - seconds
+        return [(t, v) for t, v in self.samples.get(metric, ()) if t >= cutoff]
+
+    def _tel_tick(self, n: int = 0) -> None:
+        """ Telemetry refresh loop: live values every tick, trends and charts every TEL_SLOW_EVERY ticks.
+        It stops by itself as soon as another page is shown. """
+        self._tel_job = None
+        if self._page != "telemetry" or "tel_root" not in self.refs:
+            return
+        try:
+            self._tel_update_live()
+            if n % TEL_SLOW_EVERY == 0:
+                self._tel_update_trends()
+                for metric, *_ in CHARTS:
+                    self._chart_load(metric)
+        except Exception as e:
+            self._warn_once(f"Telemetry refresh error: {e!r}", "ERROR")
+        finally:
+            self._tel_job = self.after(TEL_REFRESH_MS, lambda: self._tel_tick(n + 1))
+
+    def _tel_update_live(self) -> None:
+        """ Machine state, uptime, chips, chart headers and the reactor schematic; records chart samples """
+        state, uptime = self._tel_read("state_code"), self._tel_read("uptime_sec")
+        pos, day = float(self.data["cycle_pos"]) % 1.0, float(self.data["day_fraction"])
+        wifi_ok = int(self.data["wifi_level"]) > 0
+        self.update_data({
+            "machine_state": "--" if state is None else MACHINE_STATES.get(int(state), f"Code {int(state)}"),
+            "state_code": "--" if state is None else str(int(state)),
+            "uptime": "--" if uptime is None else self._format_uptime(uptime),
+            "mode": "Day" if pos < day else "Night",
+            "wifi_state": "OK" if wifi_ok else "OFF",
+        })
+        for key, ok in (("water_level", self.data["water_level"] == "OK"), ("wifi_state", wifi_ok)):
+            if (lbl := self.refs.get(key)) is not None:
+                lbl.configure(text_color=C_ACCENT if ok else C_DAY)
+
+        now = datetime.now().timestamp()
+        for metric, _title, unit, _color, dec, _span in CHARTS:
+            if (value := self._tel_read(metric)) is None:
+                continue
+            self.samples.setdefault(metric, deque(maxlen=4000)).append((now, value))
+            if (lbl := self.refs.get(f"cv_{metric}")) is not None:
+                lbl.configure(text=f"{value:.{dec}f} {unit}".strip())
+        self._draw_reactor()
+
+    def _tel_update_trends(self) -> None:
+        """ Day/week tiles: change of a metric now vs the reference period """
+        for rng, ref_period in TREND_ROWS:
+            for _caption, metric, unit, dec, relative in TREND_COLS:
+                now, ref = self._tel_read(metric), self._tel_read(metric, ref_period)
+                if now is None or ref is None or (relative and ref == 0):
+                    text, sign = "--", 0
+                else:
+                    delta = round((now - ref) / ref * 100 if relative else now - ref, dec)
+                    text, sign = f"{abs(delta):.{dec}f}{unit}", (delta > 0) - (delta < 0)
+                self.refs[f"tv_{rng}_{metric}"].configure(text=text)
+                self.refs[f"ta_{rng}_{metric}"].configure(
+                    text=("▲", "–", "▼")[1 - sign], text_color=C_ACCENT if sign else C_MUTED)
+
+    # === DEVICE & CHARTS === #
+    def _draw_reactor(self) -> None:
+        """ Bioreactor schematic: light strips glow with their intensity, liquid level follows WL """
+        cv = self.refs.get("reactor_canvas")
+        if cv is None:
+            return
+
+        def glow(key: str) -> str:
+            try:
+                level = min(max(float(self.data[key]), 0.0), 100.0)
+            except (TypeError, ValueError):
+                level = 0.0
+            return self._mix(C_BORDER, C_DAY, level / 100)
+
+        ok = self.data["water_level"] == "OK"
+        cv.delete("all")
+        cv.create_rectangle(36, 18, 76, 130, outline=C_MUTED, width=2)
+        cv.create_rectangle(38, 40 if ok else 92, 74, 128, fill=self._mix(C_CARD, C_ACCENT, 0.5), outline="")
+        cv.create_rectangle(16, 6, 96, 14, fill=C_CARD_ALT, outline=C_BORDER)
+        cv.create_rectangle(16, 134, 96, 142, fill=C_CARD_ALT, outline=C_BORDER)
+        cv.create_line(22, 10, 90, 10, fill=glow("light_top"), width=3, capstyle="round")
+        cv.create_line(22, 138, 90, 138, fill=glow("light_bottom"), width=3, capstyle="round")
+        for x in (18, 94):
+            cv.create_line(x, 24, x, 124, fill=glow("light_side"), width=4, capstyle="round")
+
+    def _chart_card(self, parent: Any, row: int, metric: str, title: str, color: str) -> None:
+        """ Titled chart card with the D/W/M range selector on the right """
+        box = card(parent)
+        box.grid(row=row, column=0, sticky="ew", pady=(0, GAP))
+        box.grid_columnconfigure(0, weight=1)
+        head = ctk.CTkFrame(box, fg_color="transparent")
+        head.grid(row=0, column=0, sticky="ew", padx=16, pady=(10, 0))
+        head.grid_columnconfigure(0, weight=1)
+        self._lbl(head, title, size=13, style="bold").grid(row=0, column=0, sticky="w")
+        self.refs[f"cv_{metric}"] = self._lbl(head, "--", size=13, style="bold", color=color)
+        self.refs[f"cv_{metric}"].grid(row=0, column=1, sticky="e")
+
+        canvas = ctk.CTkCanvas(box, height=CHART_H, highlightthickness=0, bg=C_CARD)
+        canvas.grid(row=1, column=0, sticky="ew", padx=(12, 4), pady=(4, 12))
+        canvas.bind("<Configure>", lambda _e, m=metric: self._draw_chart(m))
+        self.refs[f"chart_{metric}"] = canvas
+
+        picker = ctk.CTkFrame(box, fg_color="transparent")
+        picker.grid(row=0, column=1, rowspan=2, sticky="ns", padx=(0, 12), pady=10)
+        for label in CHART_SPANS:
+            btn = ctk.CTkButton(
+                picker, text=label, width=30, height=28, corner_radius=8, font=self._font(12, "bold"),
+                fg_color="transparent", hover_color=C_CARD_ALT, text_color=C_MUTED,
+                border_width=1, border_color=C_BORDER,
+                command=lambda m=metric, s=label: self._chart_select(m, s))
+            btn.pack(pady=2)
+            self.refs[f"rb_{metric}_{label}"] = btn
+        self._chart_buttons(metric)
+
+    def _chart_buttons(self, metric: str) -> None:
+        """ Highlight the active range button of a chart """
+        active = self.chart_range.get(metric, "D")
+        for label in CHART_SPANS:
+            on = label == active
+            self.refs[f"rb_{metric}_{label}"].configure(
+                fg_color=C_CARD_ALT if on else "transparent", text_color=C_ACCENT if on else C_MUTED,
+                border_color=C_ACCENT_DIM if on else C_BORDER)
+
+    def _chart_select(self, metric: str, label: str) -> None:
+        self.chart_range[metric] = label
+        self._chart_buttons(metric)
+        self._chart_load(metric)
+
+    def _chart_load(self, metric: str) -> None:
+        """ Fetch the series for the selected range and redraw """
+        span, seconds = CHART_SPANS[self.chart_range.get(metric, "D")]
+        self.chart_cache[metric] = self._series(metric, span, seconds)
+        self._draw_chart(metric)
+
+    def _draw_chart(self, metric: str) -> None:
+        """ Area line chart of chart_cache[metric] over the selected range """
+        cv = self.refs.get(f"chart_{metric}")
+        if cv is None:
+            return
+        cv.delete("all")
+        w, h = cv.winfo_width(), cv.winfo_height()
+        if w < 80 or h < 50:
+            return
+        _m, _t, _u, color, dec, min_span = next(c for c in CHARTS if c[0] == metric)
+        label = self.chart_range.get(metric, "D")
+        seconds = CHART_SPANS[label][1]
+        now = datetime.now().timestamp()
+        pts = [(t, v) for t, v in self.chart_cache.get(metric, []) if t >= now - seconds]
+        left, right, top, bottom = 46, 10, 10, 22
+        pw, ph = w - left - right, h - top - bottom
+
+        if len(pts) < 2:
+            cv.create_text(w / 2, h / 2, text="No data yet", fill=C_MUTED, font=self._font(12))
+            return
+
+        lo, hi = min(v for _, v in pts), max(v for _, v in pts)
+        if hi - lo < min_span:
+            mid = (hi + lo) / 2
+            lo, hi = mid - min_span / 2, mid + min_span / 2
+        pad = (hi - lo) * 0.08
+        lo, hi = lo - pad, hi + pad
+
+        def xy(t: float, v: float) -> tuple[float, float]:
+            return left + pw * (t - (now - seconds)) / seconds, top + ph * (hi - v) / (hi - lo)
+
+        for frac in (0, 0.5, 1):
+            y = top + ph * frac
+            cv.create_line(left, y, w - right, y, fill=C_BORDER)
+            cv.create_text(left - 6, y, text=f"{hi - (hi - lo) * frac:.{dec}f}", anchor="e",
+                           fill=C_MUTED, font=self._font(9, mono=True))
+        fmt = "%H:%M" if label == "D" else "%d.%m"
+        for t, anchor, x in ((now - seconds, "w", left), (now, "e", w - right)):
+            cv.create_text(x, h - 8, text=datetime.fromtimestamp(t).strftime(fmt), anchor=anchor,
+                           fill=C_MUTED, font=self._font(9, mono=True))
+
+        step = max(1, len(pts) // (2 * pw))
+        shown = pts[::step]
+        if shown[-1] is not pts[-1]:
+            shown.append(pts[-1])
+        line = [c for t, v in shown for c in xy(t, v)]
+        cv.create_polygon(*line, line[-2], top + ph, line[0], top + ph,
+                          fill=self._mix(C_CARD, color, 0.16), outline="")
+        cv.create_line(*line, fill=color, width=2, capstyle="round", joinstyle="round")
+        ex, ey = line[-2], line[-1]
+        cv.create_oval(ex - 4, ey - 4, ex + 4, ey + 4, fill=color, outline=C_CARD, width=2)
+
+    # === MATH & PROCESSING === #
+    def _mix(self, c1: str, c2: str, t: float) -> str:
+        """ Blends two #RRGGBB colors """
+        a = [int(c1[i:i + 2], 16) for i in (1, 3, 5)]
+        b = [int(c2[i:i + 2], 16) for i in (1, 3, 5)]
+        return "#" + "".join(f"{round(x + (y - x) * t):02X}" for x, y in zip(a, b))
+
+    def _format_uptime(self, seconds: float) -> str:
+        """ 93784 -> '1d 02:03', 7500 -> '02:05' """
+        days, rest = divmod(int(seconds), 86400)
+        hours, rest = divmod(rest, 3600)
+        return f"{days}d {hours:02d}:{rest // 60:02d}" if days else f"{hours:02d}:{rest // 60:02d}"
