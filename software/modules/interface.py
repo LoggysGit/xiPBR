@@ -247,7 +247,7 @@ class App(ctk.CTk):
         aeration_day = self.data_manager.read_setting("pwm.aeration_force_pct", "aeration_force", "aeration_force_pct", "aeration_day", default="--")
         updates["aeration_day"] = str(aeration_day)
 
-        aeration_night = self.data_manager.read_setting("daycycle.aeration_force_night_pct", "aeration_force_n", "aeration_force_night_pct", "aeration_night", default="--")
+        aeration_night = self.data_manager.read_setting("pwm.aeration_force_night_pct", "aeration_force_n", "aeration_force_night_pct", "aeration_night", default="--")
         updates["aeration_night"] = str(aeration_night)
 
         light_top = self.data_manager.read_setting("pwm.lu_brightness_pct", "lu_brightness", "lu_brightness_pct", "light_top", default="--")
@@ -877,7 +877,7 @@ class App(ctk.CTk):
         pos, day = float(self.data["cycle_pos"]) % 1.0, float(self.data["day_fraction"])
         wifi_ok = int(self.data["wifi_level"]) > 0
         self.update_data({
-            "machine_state": "--" if state is None else MACHINE_STATES.get(int(state), f"Code {int(state)}"),
+            "machine_state": "--" if state is None else MACHINE_STATES.get(int(state), f"-"),
             "state_code": "--" if state is None else str(int(state)),
             "uptime": "--" if uptime is None else self._format_uptime(uptime),
             "mode": "Day" if pos < day else "Night",

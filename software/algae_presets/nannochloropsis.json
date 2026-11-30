@@ -1,0 +1,27 @@
+{
+    "culture_name": "Nannochloropsis",
+    "description": "Nannochloropsis photobioreactor preset",
+    "double_period_s": 86400,
+    "environment": {
+      "target_temp_c": 24.0,
+      "target_ph": 8.0,
+      "min_temp_c": 18.0,
+      "max_temp_c": 30.0,
+      "min_ph": 7.2,
+      "max_ph": 8.8,
+      "solution_heat_cap": 4.0
+    },
+    "pwm": {
+      "aeration_force_day_pct": 85,
+      "aeration_force_night_pct": 45,
+      "heater_max_force_pct": 85,
+      "lb_brightness_pct": 70,
+      "ls_brightness_pct": 75,
+      "lu_brightness_pct": 80
+    },
+    "daycycle": {
+      "hours_active": 16,
+      "light_fade_sec": 30,
+      "heater_fade_sec": 15
+    }
+  }

@@ -10,6 +10,7 @@ from serial import SerialException
 
 from .config import *
 
+
 class Bridge:
     """ USB/UART Bridge class """
 
@@ -32,16 +33,15 @@ class Bridge:
 
         self.os_mode = os_mode
         self.port = port
-        self.set_os_mode(os_mode, port=port)
 
-    def set_os_mode(self, mode: str, port: str | None = None) -> None:
-        """ Switches platform mode ('windows' for tests, 'linux' for main target). """
+    def _emit_log(self, level: str, text: str) -> None:
+        self.system_queue.put(("WRITE_LOG", f"[APP] (BRIDGE | {level}) {text}"))
+
+    def set_os_mode(self, mode: str = OS, port: str | None = STM_PORT) -> None:
+        """ Switches platform mode """
         normalized = mode.strip().lower()
         if normalized not in ("windows", "linux"):
-            self.system_queue.put(
-                (f"[BRIDGE | WARN] Unknown OS mode '{mode}', keeping '{self.os_mode or 'linux'}'"),
-                None
-            )
+            self._emit_log("WARN", f"Unknown OS mode '{mode}', keeping '{self.os_mode or 'linux'}'")
             if not self.os_mode:
                 normalized = "linux"
             else:
@@ -58,12 +58,7 @@ class Bridge:
             )
 
         self._close_serial()
-        self.system_queue.put(
-            {
-                "type": "log",
-                "text": f"[BRIDGE] Mode set to '{self.os_mode}' (port: {self.port}, baud: {self.baudrate})",
-            }
-        )
+        self._emit_log("INFO", f"Mode set to '{self.os_mode}' (port: {self.port}, baud: {self.baudrate})")
 
     def _close_serial(self) -> None:
         if self._serial is not None:
@@ -86,12 +81,7 @@ class Bridge:
             )
             return True
         except SerialException as exc:
-            self.system_queue.put(
-                {
-                    "type": "log",
-                    "text": f"[BRIDGE | WARN] Cannot open {self.port} ({self.os_mode}): {exc}",
-                }
-            )
+            self._emit_log("WARN", f"Cannot open {self.port} ({self.os_mode}): {exc}")
             self._serial = None
             return False
 
@@ -114,7 +104,7 @@ class Bridge:
         """ Listener loop """
         while not self._stop_event.is_set():
             if not self._open_serial():
-                time.sleep(1.0)
+                self._stop_event.wait(1.0)
                 continue
 
             try:
@@ -124,12 +114,9 @@ class Bridge:
                     pass
 
             except SerialException as exc:
-                self.system_queue.put(
-                    (f"[BRIDGE | ERROR] Serial read error on {self.port}: {exc}"),
-                    None
-                )
+                self._emit_log("ERROR", f"Serial read error on {self.port}: {exc}")
                 self._close_serial()
-                time.sleep(0.5)
+                self._stop_event.wait(0.5)
 
         self._close_serial()
 

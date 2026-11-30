@@ -1,0 +1,27 @@
+{
+    "culture_name": "Pleurochrysis",
+    "description": "Pleurochrysis photobioreactor preset",
+    "double_period_s": 86400,
+    "environment": {
+      "target_temp_c": 23.0,
+      "target_ph": 8.1,
+      "min_temp_c": 18.0,
+      "max_temp_c": 29.0,
+      "min_ph": 7.4,
+      "max_ph": 8.7,
+      "solution_heat_cap": 4.0
+    },
+    "pwm": {
+      "aeration_force_day_pct": 75,
+      "aeration_force_night_pct": 40,
+      "heater_max_force_pct": 85,
+      "lb_brightness_pct": 65,
+      "ls_brightness_pct": 70,
+      "lu_brightness_pct": 75
+    },
+    "daycycle": {
+      "hours_active": 16,
+      "light_fade_sec": 30,
+      "heater_fade_sec": 15
+    }
+  }

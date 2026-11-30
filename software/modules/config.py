@@ -31,9 +31,10 @@ CONSOLE_LINES, CONSOLE_CHARS, CONSOLE_HISTORY = 4, 52, 500
 # Other configuration
 BAUDRATE = 115200
 STM_PORT = ""
-OS = "STM_PORT"
+OS = "windows"
 
 SECONDS_DAY = 86400
+
 ALLOWED_TELEMETRY_COLUMNS = {
     "temp",
     "ph",

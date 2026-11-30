@@ -209,8 +209,8 @@ class DataManager:
         now (one), week_ago (one), month_ago (one), last_week (list), last_month (list)
         """
         if metric_type not in ALLOWED_TELEMETRY_COLUMNS:
-            self.system_queue.put(
-                f"[APP] (DATA MANAGER | ERROR) Unknown telemetry type: {metric_type}"
+            self.system_queue.put("WRITE_LOG",
+                (f"[APP] (DATA MANAGER | ERROR) Unknown telemetry type: {metric_type}")
             )
             return None
 
@@ -248,8 +248,8 @@ class DataManager:
                     return [r[0] for r in rows]
 
                 case _:
-                    self.system_queue.put(
-                        f"[APP] (DATA MANAGER | ERROR) Unknown telemetry time range: {time_range}"
+                    self.system_queue.put("WRITE_LOG",
+                        (f"[APP] (DATA MANAGER | ERROR) Unknown telemetry time range: {time_range}")
                     )
                     return None
 
