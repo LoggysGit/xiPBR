@@ -64,6 +64,105 @@ class DataManager:
             )
             return {}
 
+    def get_available_presets(self) -> list[str]:
+            """ Returns all available presets """
+            if not PRESETS_DIR.exists() or not PRESETS_DIR.is_dir():
+                return []
+
+            presets: list[str] = []
+            for entry in PRESETS_DIR.iterdir():
+                if entry.is_file() and entry.suffix.lower() == ".json":
+                    presets.append(entry.stem)
+
+            return sorted(presets)
+
+    def load_settings(self, culture: str) -> dict[str, Any] | None:
+        """ Loads culture preset and saves to settings """
+        preset_path = Path(DATA_DIR) / f"{culture}.json"
+        if not preset_path.exists():
+            self.system_queue.put(
+                ("WRITE_LOG", f"[APP] (DATA MANAGER | ERROR) Preset file not found: {preset_path}")
+            )
+            return None
+
+        try:
+            with preset_path.open("r", encoding="utf-8") as f:
+                preset = json.load(f)
+            if not isinstance(preset, dict):
+                raise ValueError("Preset root must be a JSON object")
+        except Exception as e:
+            self.system_queue.put(
+                ("WRITE_LOG", f"[APP] (DATA MANAGER | ERROR) Failed to load preset {preset_path}: {e}")
+            )
+            return None
+
+        current = self._load_settings_dict()
+        cur_sys = current.get("system") if isinstance(current.get("system"), dict) else {}
+        cur_env = current.get("environment") if isinstance(current.get("environment"), dict) else {}
+        cur_pwm = current.get("pwm") if isinstance(current.get("pwm"), dict) else {}
+        cur_day = current.get("daycycle") if isinstance(current.get("daycycle"), dict) else {}
+
+        p_sys = preset.get("system") if isinstance(preset.get("system"), dict) else {}
+        p_env = preset.get("environment") if isinstance(preset.get("environment"), dict) else {}
+        p_pwm = preset.get("pwm") if isinstance(preset.get("pwm"), dict) else {}
+        p_day = preset.get("daycycle") if isinstance(preset.get("daycycle"), dict) else {}
+
+        volume_ml = p_sys.get("volume_ml", p_env.get("volume_ml", cur_sys.get("volume_ml", current.get("volume_ml", 8000))))
+        harvest_amount_ml = p_sys.get(
+            "harvest_amount_ml",
+            p_env.get("harvest_amount_ml", cur_sys.get("harvest_amount_ml", current.get("harvest_amount_ml", 2000))),
+        )
+
+        aeration_day = p_pwm.get(
+            "aeration_force_day_pct",
+            p_pwm.get("aeration_force_pct", cur_pwm.get("aeration_force_day_pct", 80)),
+        )
+        aeration_night = p_pwm.get(
+            "aeration_force_night_pct",
+            p_day.get("aeration_force_night_pct", cur_pwm.get("aeration_force_night_pct", 40)),
+        )
+
+        merged: dict[str, Any] = {
+            "system": {
+                "volume_ml": volume_ml,
+                "harvest_amount_ml": harvest_amount_ml,
+            },
+            "culture_name": preset.get("culture_name", culture),
+            "double_period_s": preset.get("double_period_s", current.get("double_period_s", 86400)),
+            "environment": {
+                "target_temp_c": p_env.get("target_temp_c", cur_env.get("target_temp_c", 32.0)),
+                "target_ph": p_env.get("target_ph", cur_env.get("target_ph", 9.5)),
+                "solution_heat_cap": p_env.get("solution_heat_cap", cur_env.get("solution_heat_cap", 4.1)),
+            },
+            "pwm": {
+                "aeration_force_day_pct": aeration_day,
+                "aeration_force_night_pct": aeration_night,
+                "heater_max_force_pct": p_pwm.get("heater_max_force_pct", cur_pwm.get("heater_max_force_pct", 100)),
+                "lb_brightness_pct": p_pwm.get("lb_brightness_pct", cur_pwm.get("lb_brightness_pct", 70)),
+                "ls_brightness_pct": p_pwm.get("ls_brightness_pct", cur_pwm.get("ls_brightness_pct", 70)),
+                "lu_brightness_pct": p_pwm.get("lu_brightness_pct", cur_pwm.get("lu_brightness_pct", 80)),
+            },
+            "daycycle": {
+                "hours_active": p_day.get("hours_active", cur_day.get("hours_active", 16)),
+                "light_fade_sec": p_day.get("light_fade_sec", cur_day.get("light_fade_sec", 30)),
+                "heater_fade_sec": p_day.get("heater_fade_sec", cur_day.get("heater_fade_sec", 15)),
+            },
+        }
+
+        out_path = self._settings_path()
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            with out_path.open("w", encoding="utf-8") as f:
+                json.dump(merged, f, indent=2, ensure_ascii=False)
+        except Exception as e:
+            self.system_queue.put(
+                ("WRITE_LOG", f"[APP] (DATA MANAGER | ERROR) Failed to write settings file {out_path}: {e}")
+            )
+            return None
+
+        self.send_settings()
+        return merged
+
     def get_settings(self, key: str, default: Any = "-") -> Any:
         """ Returns setting value by key """
         settings = self._load_settings_dict()
@@ -262,4 +361,77 @@ class DataManager:
             conn.close()
 
     def get_wifi(self) -> int:
-        """ Returns wi-fi level signal """
+        """ Returns wi-fi level signal (0..3) """
+        mode = OS.strip().lower()
+        if mode not in ("windows", "linux"):
+            import platform
+            sys_name = platform.system().lower()
+            mode = "windows" if "win" in sys_name else "linux"
+
+        def pct_to_level(pct: float) -> int:
+            if pct <= 0:
+                return 0
+            if pct < 34:
+                return 1
+            if pct < 67:
+                return 2
+            return 3
+
+        try:
+            if mode == "windows":
+                import re
+                import subprocess
+
+                proc = subprocess.run(
+                    ["netsh", "wlan", "show", "interfaces"],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=2,
+                )
+                if proc.returncode != 0 or not proc.stdout:
+                    return 0
+
+                for line in proc.stdout.splitlines():
+                    if "signal" in line.lower() or "сигнал" in line.lower():
+                        m = re.search(r"(\d+)\s*%", line)
+                        if m:
+                            return pct_to_level(float(m.group(1)))
+                return 0
+
+            # Linux
+            wireless_path = Path("/proc/net/wireless")
+            if wireless_path.exists():
+                content = wireless_path.read_text(encoding="utf-8", errors="replace")
+                for line in content.splitlines()[2:]:
+                    parts = line.split()
+                    if len(parts) >= 3:
+                        raw_link = parts[2].rstrip(".")
+                        val = float(raw_link)
+                        if val <= 0:
+                            return 0
+                        # В /proc/net/wireless качество часто бывает до 70 (в iwconfig/wext) или до 100
+                        pct = val if val > 70 else (val / 70.0) * 100.0
+                        return pct_to_level(min(100.0, pct))
+
+            import subprocess
+
+            proc = subprocess.run(
+                ["nmcli", "-t", "-f", "IN-USE,SIGNAL", "dev", "wifi"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=2,
+            )
+            if proc.returncode == 0 and proc.stdout:
+                for line in proc.stdout.splitlines():
+                    if line.startswith("*:"):
+                        sig_str = line.split(":", 1)[1].strip()
+                        if sig_str.isdigit():
+                            return pct_to_level(float(sig_str))
+
+            return 0
+        except Exception:
+            return 0

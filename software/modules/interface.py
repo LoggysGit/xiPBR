@@ -244,7 +244,7 @@ class App(ctk.CTk):
             except ValueError:
                 pass
 
-        aeration_day = self.data_manager.read_setting("pwm.aeration_force_pct", "aeration_force", "aeration_force_pct", "aeration_day", default="--")
+        aeration_day = self.data_manager.read_setting("pwm.aeration_force_day_pct", "aeration_force", "aeration_force_day_pct", "aeration_day", default="--")
         updates["aeration_day"] = str(aeration_day)
 
         aeration_night = self.data_manager.read_setting("pwm.aeration_force_night_pct", "aeration_force_n", "aeration_force_night_pct", "aeration_night", default="--")

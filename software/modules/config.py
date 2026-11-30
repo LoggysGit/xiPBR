@@ -4,7 +4,10 @@ from pathlib import Path
 
 # Path configuration
 BASE_DIR = Path(__file__).resolve().parent.parent
+
+PRESETS_DIR = BASE_DIR / "algae_presets"
 DATA_DIR = BASE_DIR / "data"
+
 LOG_FILE = DATA_DIR / "logs.log"
 DB_FILE = DATA_DIR / "telemetry.db"
 SETTINGS_FILE = DATA_DIR / "settings.json"
