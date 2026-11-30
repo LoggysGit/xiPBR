@@ -59,7 +59,7 @@ class DataManager:
                 data = json.load(f)
             return data if isinstance(data, dict) else {}
         except Exception as e:
-            self.system_queue.put(
+            self.system_queue.put("WRITE_LOG",
                 f"[APP] (DATA MANAGER | ERROR) Failed to read settings file {path}: {e}"
             )
             return {}

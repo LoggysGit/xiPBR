@@ -1,5 +1,17 @@
 #include "bridge.h"
 
+namespace {
+    constexpr uint32_t SETTINGS_MAGIC = 0x58504252UL; // "XPBR"
+    constexpr uint16_t SETTINGS_VERSION = 1U;
+    constexpr int SETTINGS_EEPROM_ADDR = 0;
+
+    struct StoredSettingsBlob {
+        uint32_t magic;
+        uint16_t version;
+        SettingsPacket settings;
+    };
+}
+
 DataBridge::DataBridge(SettingsPacket& setts,
                        Stream& serial_port,
                        uint32_t baudrate)
@@ -13,10 +25,13 @@ DataBridge::DataBridge(SettingsPacket& setts,
 }
 
 bool DataBridge::init() {
-    if (&_port == &Serial) Serial.begin(_baudrate);
-    else static_cast<HardwareSerial&>(_port).begin(_baudrate);
+    if (&_port == &Serial) {
+        Serial.begin(_baudrate);
+    } else {
+        static_cast<HardwareSerial&>(_port).begin(_baudrate);
+    }
 
-    Serial.println("[System] xiPBR launched. Initting...");
+    _port.println("[System] xiPBR launched. Initting...");
 
     _rx_index = 0;
     std::memset(_rx_buffer, 0, sizeof(_rx_buffer));
@@ -47,8 +62,16 @@ void DataBridge::tick() {
 bool DataBridge::sendTelemetryData(const TelemetryPacket& packet) {
     if (!_initialized) return false;
 
-    // TODO
-    return false;
+    JsonDocument doc;
+    doc["type"] = "telemetry";
+    doc["temp"] = packet.temp;
+    doc["ph"] = packet.ph;
+    doc["turbidity_ntu"] = packet.turbidity_ntu;
+    doc["water_level_ok"] = packet.water_level_ok;
+    doc["uptime_sec"] = packet.uptime_sec;
+    doc["state_code"] = packet.state_code;
+
+    return writeJsonLine(doc);
 }
 
 void DataBridge::setCommandCallback(CommandCallback cb) {
@@ -77,8 +100,7 @@ void DataBridge::readIncomingLines() {
 
         if (_rx_index < (RX_BUFFER_SIZE - 1)) {
             _rx_buffer[_rx_index++] = ch;
-        }
-        else {
+        } else {
             _rx_index = 0;
             std::memset(_rx_buffer, 0, sizeof(_rx_buffer));
         }
@@ -105,11 +127,23 @@ bool DataBridge::writeJsonLine(const JsonDocument& doc) {
 }
 
 bool DataBridge::writeSettingsStorage(const SettingsPacket& data) {
-    // TODO
-    return false;
+    StoredSettingsBlob blob{};
+    blob.magic = SETTINGS_MAGIC;
+    blob.version = SETTINGS_VERSION;
+    blob.settings = data;
+
+    EEPROM.put(SETTINGS_EEPROM_ADDR, blob);
+    return true;
 }
 
 bool DataBridge::readSettingsStorage(SettingsPacket& out_data) {
-    // TODO
-    return false;
+    StoredSettingsBlob blob{};
+    EEPROM.get(SETTINGS_EEPROM_ADDR, blob);
+
+    if (blob.magic != SETTINGS_MAGIC || blob.version != SETTINGS_VERSION) {
+        return false;
+    }
+
+    out_data = blob.settings;
+    return true;
 }
