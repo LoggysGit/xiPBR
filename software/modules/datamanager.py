@@ -9,6 +9,7 @@ from typing import Any
 
 from .config import *
 
+
 class DataManager:
     """ Data manager class """
 
@@ -50,7 +51,7 @@ class DataManager:
         return Path(SETTINGS_FILE)
 
     def _load_settings_dict(self) -> dict[str, Any]:
-        """ Loads flat settings dict """
+        """ Loads settings dict """
         path = self._settings_path()
         if not path.exists():
             return {}
@@ -59,22 +60,22 @@ class DataManager:
                 data = json.load(f)
             return data if isinstance(data, dict) else {}
         except Exception as e:
-            self.system_queue.put("WRITE_LOG",
-                f"[APP] (DATA MANAGER | ERROR) Failed to read settings file {path}: {e}"
+            self.system_queue.put(
+                ("WRITE_LOG", f"[APP] (DATA MANAGER | ERROR) Failed to read settings file {path}: {e}")
             )
             return {}
 
     def get_available_presets(self) -> list[str]:
-            """ Returns all available presets """
-            if not PRESETS_DIR.exists() or not PRESETS_DIR.is_dir():
-                return []
+        """ Returns all available presets """
+        if not PRESETS_DIR.exists() or not PRESETS_DIR.is_dir():
+            return []
 
-            presets: list[str] = []
-            for entry in PRESETS_DIR.iterdir():
-                if entry.is_file() and entry.suffix.lower() == ".json":
-                    presets.append(entry.stem)
+        presets: list[str] = []
+        for entry in PRESETS_DIR.iterdir():
+            if entry.is_file() and entry.suffix.lower() == ".json":
+                presets.append(entry.stem)
 
-            return sorted(presets)
+        return sorted(presets)
 
     def load_settings(self, culture: str) -> dict[str, Any] | None:
         """ Loads culture preset and saves to settings """
@@ -167,7 +168,7 @@ class DataManager:
         """ Returns setting value by key """
         settings = self._load_settings_dict()
         return settings.get(key, default)
-    
+
     def read_setting(self, *keys: str, default: Any = "--") -> Any:
         """ Read setting by path or flat key """
         for key in keys:
@@ -188,66 +189,119 @@ class DataManager:
                 return val
         return default
 
-    def format_settings_packet(self, raw_settings: dict[str, Any] | None = None) -> dict[str, int]:
-        """ Formats settings dict for sending """
+    def format_settings_packet(self, raw_settings: dict[str, Any] | None = None) -> dict[str, int | float]:
+        """ Formats settings dict for SettingsPacket """
         src = self._load_settings_dict() if raw_settings is None else raw_settings
+
+        sections = [
+            src.get("system") if isinstance(src.get("system"), dict) else {},
+            src.get("environment") if isinstance(src.get("environment"), dict) else {},
+            src.get("pwm") if isinstance(src.get("pwm"), dict) else {},
+            src.get("daycycle") if isinstance(src.get("daycycle"), dict) else {},
+            src,
+        ]
 
         def pick(names: tuple[str, ...], fallback: Any) -> Any:
             for name in names:
-                if name in src and src[name] is not None:
-                    return src[name]
+                for sec in sections:
+                    if name in sec and sec[name] is not None:
+                        return sec[name]
             return fallback
 
-        target_temp_c = float(pick(("target_temp_100", "target_temp_c", "target_temp"), 0.0))
-        if "target_temp_100" in src and src["target_temp_100"] is not None:
-            target_temp_100 = int(float(src["target_temp_100"]))
-        else:
-            target_temp_100 = int(round(target_temp_c * 100))
+        def clamp_int(val: Any, lo: int, hi: int, fallback: int = 0) -> int:
+            try:
+                num = int(round(float(val)))
+            except (TypeError, ValueError):
+                num = fallback
+            return max(lo, min(hi, num))
 
-        if "target_ph_10" in src and src["target_ph_10"] is not None:
-            target_ph_10 = int(float(src["target_ph_10"]))
-        else:
-            target_ph_10 = int(round(float(pick(("target_ph",), 0.0)) * 10))
+        def clamp_float(val: Any, lo: float, hi: float, fallback: float = 0.0) -> float:
+            try:
+                num = float(val)
+            except (TypeError, ValueError):
+                num = fallback
+            return max(lo, min(hi, num))
 
-        volume_ml = int(float(pick(("volume_ml",), 0)))
-        solution_heat_cap = float(pick(("solution_heat_cap",), 4.1))
-        harvest_amount_ml = int(float(pick(("harvest_amount_ml",), 0)))
+        target_temp = clamp_float(
+            pick(("target_temp", "target_temp_c"), 25.0),
+            -50.0,
+            150.0,
+            25.0,
+        )
+        target_ph = clamp_float(
+            pick(("target_ph",), 7.5),
+            0.0,
+            14.0,
+            7.5,
+        )
+        volume_ml = clamp_int(pick(("volume_ml",), 8000), 0, 65535, 8000)
+        solution_heat_cap = clamp_float(
+            pick(("solution_heat_cap",), 4.1),
+            0.0,
+            20.0,
+            4.1,
+        )
+        harvest_amount_ml = clamp_int(pick(("harvest_amount_ml",), 2000), 0, 65535, 2000)
 
-        aeration_force = int(float(pick(("aeration_force", "aeration_force_pct", "aeration_day"), 0)))
-        heater_max_force = int(float(pick(("heater_max_force", "heater_max_force_pct"), 0)))
-        lb_brightness = int(float(pick(("lb_brightness", "lb_brightness_pct", "light_bottom"), 0)))
-        ls_brightness = int(float(pick(("ls_brightness", "ls_brightness_pct", "light_side"), 0)))
-        lu_brightness = int(float(pick(("lu_brightness", "lu_brightness_pct", "light_top"), 0)))
+        aeration_force = clamp_int(
+            pick(("aeration_force", "aeration_force_day_pct", "aeration_force_pct", "aeration_day"), 80),
+            0,
+            100,
+            80,
+        )
+        heater_max_force = clamp_int(
+            pick(("heater_max_force", "heater_max_force_pct"), 100),
+            0,
+            100,
+            100,
+        )
+        lb_brightness = clamp_int(
+            pick(("lb_brightness", "lb_brightness_pct", "light_bottom"), 70),
+            0,
+            100,
+            70,
+        )
+        ls_brightness = clamp_int(
+            pick(("ls_brightness", "ls_brightness_pct", "light_side"), 70),
+            0,
+            100,
+            70,
+        )
+        lu_brightness = clamp_int(
+            pick(("lu_brightness", "lu_brightness_pct", "light_top"), 80),
+            0,
+            100,
+            80,
+        )
 
-        hours_active = int(float(pick(("hours_active",), 0)))
-        light_fade_sec = int(float(pick(("light_fade_sec",), 0)))
-        heater_fade_sec = int(float(pick(("heater_fade_sec",), 0)))
-        aeration_force_n = int(float(pick(("aeration_force_n", "aeration_force_night_pct", "aeration_night"), 0)))
-
-        heat_cap_val = (
-            int(round(solution_heat_cap * 100))
-            if isinstance(solution_heat_cap, float) and not solution_heat_cap.is_integer()
-            else int(solution_heat_cap)
+        hours_active = clamp_int(pick(("hours_active",), 16), 0, 24, 16)
+        light_fade_sec = clamp_int(pick(("light_fade_sec",), 30), 0, 255, 30)
+        heater_fade_sec = clamp_int(pick(("heater_fade_sec",), 15), 0, 255, 15)
+        aeration_force_n = clamp_int(
+            pick(("aeration_force_n", "aeration_force_night_pct", "aeration_night"), 40),
+            0,
+            65535,
+            40,
         )
 
         return {
-            "target_temp_100": max(0, min(65535, target_temp_100)),
-            "target_ph_10": max(0, min(255, target_ph_10)),
-            "volume_ml": max(0, min(65535, volume_ml)),
-            "solution_heat_cap": max(0, min(65535, heat_cap_val)),
-            "harvest_amount_ml": max(0, min(65535, harvest_amount_ml)),
-            "aeration_force": max(0, min(100, aeration_force)),
-            "heater_max_force": max(0, min(100, heater_max_force)),
-            "lb_brightness": max(0, min(100, lb_brightness)),
-            "ls_brightness": max(0, min(100, ls_brightness)),
-            "lu_brightness": max(0, min(100, lu_brightness)),
-            "hours_active": max(0, min(24, hours_active)),
-            "light_fade_sec": max(0, min(255, light_fade_sec)),
-            "heater_fade_sec": max(0, min(255, heater_fade_sec)),
-            "aeration_force_n": max(0, min(65535, aeration_force_n)),
+            "target_temp": round(target_temp, 3),
+            "target_ph": round(target_ph, 3),
+            "volume_ml": volume_ml,
+            "solution_heat_cap": round(solution_heat_cap, 3),
+            "harvest_amount_ml": harvest_amount_ml,
+            "aeration_force": aeration_force,
+            "heater_max_force": heater_max_force,
+            "lb_brightness": lb_brightness,
+            "ls_brightness": ls_brightness,
+            "lu_brightness": lu_brightness,
+            "hours_active": hours_active,
+            "light_fade_sec": light_fade_sec,
+            "heater_fade_sec": heater_fade_sec,
+            "aeration_force_n": aeration_force_n,
         }
 
-    def send_settings(self) -> dict[str, int]:
+    def send_settings(self) -> dict[str, int | float]:
         """ Reads settings and formats packet """
         raw = self._load_settings_dict()
         packet = self.format_settings_packet(raw)
@@ -268,12 +322,15 @@ class DataManager:
         self._ensure_storage()
         ts = int(time.time())
 
-        temp = round(int(self._get_field(telemetry, "temp_in_100", 0)) / 100.0, 2)
-        ph = round(int(self._get_field(telemetry, "ph_10", 0)) / 10.0, 1)
-        turbidity_percent = round(int(self._get_field(telemetry, "turbidity_ntu_100", 0)) / 100.0, 2)
+        temp = round(float(self._get_field(telemetry, "temp", 0.0)), 2)
+        ph = round(float(self._get_field(telemetry, "ph", 0.0)), 2)
+        turbidity_percent = round(
+            float(self._get_field(telemetry, "turbidity_ntu", self._get_field(telemetry, "turbidity_percent", 0.0))),
+            2,
+        )
         water_level_ok = 1 if bool(self._get_field(telemetry, "water_level_ok", False)) else 0
-        uptime_sec = int(self._get_field(telemetry, "uptime_sec", 0))
-        state_code = int(self._get_field(telemetry, "state_code", 0))
+        uptime_sec = int(float(self._get_field(telemetry, "uptime_sec", 0)))
+        state_code = int(float(self._get_field(telemetry, "state_code", 0)))
 
         conn = sqlite3.connect(DB_FILE)
         try:
@@ -308,8 +365,8 @@ class DataManager:
         now (one), week_ago (one), month_ago (one), last_week (list), last_month (list)
         """
         if metric_type not in ALLOWED_TELEMETRY_COLUMNS:
-            self.system_queue.put("WRITE_LOG",
-                (f"[APP] (DATA MANAGER | ERROR) Unknown telemetry type: {metric_type}")
+            self.system_queue.put(
+                ("WRITE_LOG", f"[APP] (DATA MANAGER | ERROR) Unknown telemetry type: {metric_type}")
             )
             return None
 
@@ -347,8 +404,8 @@ class DataManager:
                     return [r[0] for r in rows]
 
                 case _:
-                    self.system_queue.put("WRITE_LOG",
-                        (f"[APP] (DATA MANAGER | ERROR) Unknown telemetry time range: {time_range}")
+                    self.system_queue.put(
+                        ("WRITE_LOG", f"[APP] (DATA MANAGER | ERROR) Unknown telemetry time range: {time_range}")
                     )
                     return None
 
@@ -357,6 +414,23 @@ class DataManager:
                 (target_ts,),
             ).fetchone()
             return row[0] if row is not None else None
+        finally:
+            conn.close()
+
+    def purge_database(self) -> None:
+        """ Purges all data from the database """
+        self._ensure_storage()
+        conn = sqlite3.connect(DB_FILE)
+        try:
+            with conn:
+                conn.execute("DELETE FROM telemetry")
+            self.system_queue.put(
+                ("WRITE_LOG", "[APP] (DATA MANAGER | INFO) Telemetry database purged")
+            )
+        except Exception as e:
+            self.system_queue.put(
+                ("WRITE_LOG", f"[APP] (DATA MANAGER | ERROR) Failed to purge database: {e}")
+            )
         finally:
             conn.close()
 
@@ -411,7 +485,6 @@ class DataManager:
                         val = float(raw_link)
                         if val <= 0:
                             return 0
-                        # В /proc/net/wireless качество часто бывает до 70 (в iwconfig/wext) или до 100
                         pct = val if val > 70 else (val / 70.0) * 100.0
                         return pct_to_level(min(100.0, pct))
 
