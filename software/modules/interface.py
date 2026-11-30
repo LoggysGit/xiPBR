@@ -114,7 +114,7 @@ class App(ctk.CTk):
     def _initial_state(self) -> dict[str, Any]:
         """ Initial UI state """
         return {
-            "greeting": "",
+            "greeting": "Hello, User!",
             "well_being": "--",
             "days_until_harvest": "--d --h",
             "culture_name": "",
@@ -451,14 +451,14 @@ class App(ctk.CTk):
 
         culture_box = ctk.CTkFrame(left, fg_color="transparent")
         culture_box.pack(anchor="w", pady=(12, 0))
+        self._lbl(culture_box, key="culture_name", size=12, style="italic", color=C_ACCENT,
+                  fg_color=C_CARD_ALT, corner_radius=12, pady=3).pack(side="left", padx=(0, 10))
         ctk.CTkButton(
             culture_box, text="Change Culture", width=104, height=22, corner_radius=11,
             font=self._font(10, "bold"), text_color=C_ACCENT, fg_color="transparent",
             hover_color=C_CARD_ALT, border_width=1, border_color=C_ACCENT_DIM,
             command=lambda: self.system_queue.put(("ui_event", {"event": "change_culture"})),
-        ).pack(side="left", padx=(0, 10))
-        self._lbl(culture_box, key="culture_name", size=12, style="italic", color=C_ACCENT,
-                  fg_color=C_CARD_ALT, corner_radius=12, pady=3).pack(side="left")
+        ).pack(side="left")
 
         right = ctk.CTkFrame(hero, fg_color="transparent")
         right.grid(row=0, column=1, sticky="nsew", padx=(8, 20), pady=14)

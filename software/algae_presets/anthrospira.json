@@ -1,0 +1,27 @@
+{
+  "culture_name": "Arthrospira platensis",
+  "description": "Spirulina alkaline photobioreactor preset",
+  "double_period_s": 86400,
+  "environment": {
+    "target_temp_c": 32.0,
+    "target_ph": 9.5,
+    "min_temp_c": 25.0,
+    "max_temp_c": 38.0,
+    "min_ph": 8.5,
+    "max_ph": 10.2,
+    "solution_heat_cap": 4.1
+  },
+  "pwm": {
+    "aeration_force_day_pct": 80,
+    "aeration_force_night_pct": 40,
+    "heater_max_force_pct": 90,
+    "lb_brightness_pct": 70,
+    "ls_brightness_pct": 70,
+    "lu_brightness_pct": 80
+  },
+  "daycycle": {
+    "hours_active": 16,
+    "light_fade_sec": 30,
+    "heater_fade_sec": 15
+  }
+}

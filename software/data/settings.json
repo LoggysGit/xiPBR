@@ -1,15 +1,18 @@
 {
+    "system": {
+      "volume_ml": 8000,
+      "harvest_amount_ml": 2000
+    },
     "culture_name": "Anthrospira platensis",
     "double_period_s": 86400,
     "environment": {
       "target_temp_c": 32.0,
       "target_ph": 9.5,
-      "volume_ml": 8000,
-      "solution_heat_cap": 4.1,
-      "harvest_amount_ml": 2000
+      "solution_heat_cap": 4.1
     },
     "pwm": {
-      "aeration_force_pct": 80,
+      "aeration_force_day_pct": 80,
+      "aeration_force_night_pct": 40,
       "heater_max_force_pct": 100,
       "lb_brightness_pct": 70,
       "ls_brightness_pct": 70,
@@ -18,7 +21,6 @@
     "daycycle": {
       "hours_active": 16,
       "light_fade_sec": 30,
-      "heater_fade_sec": 15,
-      "aeration_force_night_pct": 40
+      "heater_fade_sec": 15
     }
   }
