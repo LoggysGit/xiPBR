@@ -1,5 +1,8 @@
 #include "cultivator.h"
 
+#include <cmath>
+#include <cstring>
+
 Cultivator::Cultivator(TelemetryPacket& telemetry, SettingsPacket& setts, DataBridge& dataBridge)
     : telemetry_(telemetry),
       setts_(setts),
@@ -21,7 +24,7 @@ Cultivator::Cultivator(TelemetryPacket& telemetry, SettingsPacket& setts, DataBr
 
 bool Cultivator::init() {
     /* Set pins */
-    pinMode(TEMP_SENSOR_PIN, INPUT);
+    pinMode(TEMP_SENSOR_PIN, INPUT_PULLUP);
     pinMode(PH_SENSOR_PIN, INPUT);
     pinMode(WL_SENSOR_PIN, INPUT);
 
@@ -31,14 +34,30 @@ bool Cultivator::init() {
     pinMode(LU_PIN, OUTPUT);
     pinMode(PH_MOTOR_PIN, OUTPUT);
 
+    pinMode(TB6612_PWMA_PIN, OUTPUT);
+    pinMode(TB6612_AIN1_PIN, OUTPUT);
+    pinMode(TB6612_AIN2_PIN, OUTPUT);
+    pinMode(TB6612_PWMB_PIN, OUTPUT);
+    pinMode(TB6612_BIN1_PIN, OUTPUT);
+    pinMode(TB6612_BIN2_PIN, OUTPUT);
+    pinMode(TB6612_STBY_PIN, OUTPUT);
+
+    digitalWrite(TB6612_STBY_PIN, LOW);
+    digitalWrite(TB6612_AIN1_PIN, LOW);
+    digitalWrite(TB6612_AIN2_PIN, LOW);
+    digitalWrite(TB6612_BIN1_PIN, LOW);
+    digitalWrite(TB6612_BIN2_PIN, LOW);
+    analogWrite(TB6612_PWMA_PIN, 0);
+    analogWrite(TB6612_PWMB_PIN, 0);
+
     digitalWrite(HEATER_MOS_PIN, LOW);
     digitalWrite(PH_MOTOR_PIN, LOW);
     analogWrite(HEATER_MOS_PIN, 0);
 
     /* Init telemetry defaults */
-    telemetry_.temp_in_100 = 0;
-    telemetry_.ph_10 = 0;
-    telemetry_.turbidity_ntu_100 = 0;
+    telemetry_.temp = 0.0f;
+    telemetry_.ph = 0.0f;
+    telemetry_.turbidity_ntu = 0.0f;
     telemetry_.water_level_ok = false;
     telemetry_.uptime_sec = 0;
     telemetry_.state_code = 0;
@@ -66,26 +85,82 @@ void Cultivator::tick() {
     updateHeaterCurve(now_ms);
 
     // Execute 12h cycle tick
-    if (static_cast<uint32_t>(now_ms - last_12h_ms_) >= TWELVE_HOUR_INTERVAL_MS) {
+    if (static_cast<uint32_t>(now_ms - last_12h_ms_) >= HOUR12_INTERVAL_MS) {
         last_12h_ms_ = now_ms;
         runTwelveHourTasks(now_ms);
     }
 
     // Execute 30m cycle tick
-    if (static_cast<uint32_t>(now_ms - last_30m_ms_) >= THIRTY_MIN_INTERVAL_MS) {
+    if (static_cast<uint32_t>(now_ms - last_30m_ms_) >= MIN30_INTERVAL_MS) {
         last_30m_ms_ = now_ms;
         runThirtyMinuteTasks(now_ms);
     }
 
-    // Read time
-    // - (ds3231)
+    // Read real time
+    // - [not used yet]
 }
 
 bool Cultivator::harvest() {
-    if (!initialized_) return false;
+    if (!initialized_ || harvest_running_ || HARVEST_PUMP_MLS <= 0.0f) return false;
 
-    // TODO
-    return false;
+    const float sec_per_vol = static_cast<float>(setts_.harvest_amount_ml) /
+                              static_cast<float>(HARVEST_PUMP_MLS);
+    const float forward_s = sec_per_vol + static_cast<float>(HARVEST_PREPUMP_S);
+    if (forward_s <= 0.0f) return false;
+
+    harvest_forward_ms_ = static_cast<uint32_t>(forward_s * 1000.0f);
+    harvest_reverse_ms_ = static_cast<uint32_t>(HARVEST_PREPUMP_S) * 1000UL;
+    harvest_start_ms_ = millis();
+    harvest_reversing_ = false;
+    harvest_running_ = true;
+
+    digitalWrite(TB6612_STBY_PIN, HIGH);
+
+    // Turn on both A and B
+    digitalWrite(TB6612_AIN1_PIN, HIGH);
+    digitalWrite(TB6612_AIN2_PIN, LOW);
+    analogWrite(TB6612_PWMA_PIN, PWM_MAX_DUTY);
+
+    digitalWrite(TB6612_BIN1_PIN, HIGH);
+    digitalWrite(TB6612_BIN2_PIN, LOW);
+    analogWrite(TB6612_PWMB_PIN, PWM_MAX_DUTY);
+
+    return true;
+}
+
+void Cultivator::updateHarvest(uint32_t now_ms) {
+    if (!harvest_running_) return;
+
+    const uint32_t elapsed = static_cast<uint32_t>(now_ms - harvest_start_ms_);
+
+    if (!harvest_reversing_) {
+        if (elapsed < harvest_forward_ms_) return;
+
+        // Turn off B
+        digitalWrite(TB6612_BIN1_PIN, LOW);
+        digitalWrite(TB6612_BIN2_PIN, LOW);
+        analogWrite(TB6612_PWMB_PIN, 0);
+
+        if (harvest_reverse_ms_ > 0) {
+            // Reverse A
+            harvest_reversing_ = true;
+            harvest_start_ms_ = now_ms;
+            digitalWrite(TB6612_AIN1_PIN, LOW);
+            digitalWrite(TB6612_AIN2_PIN, HIGH);
+            analogWrite(TB6612_PWMA_PIN, PWM_MAX_DUTY);
+            return;
+        }
+    } else if (elapsed < harvest_reverse_ms_) {
+        return;
+    }
+
+    digitalWrite(TB6612_AIN1_PIN, LOW);
+    digitalWrite(TB6612_AIN2_PIN, LOW);
+    analogWrite(TB6612_PWMA_PIN, 0);
+    digitalWrite(TB6612_STBY_PIN, LOW);
+
+    harvest_running_ = false;
+    harvest_reversing_ = false;
 }
 
 void Cultivator::runThirtyMinuteTasks(uint32_t now_ms) {
@@ -95,57 +170,47 @@ void Cultivator::runThirtyMinuteTasks(uint32_t now_ms) {
 
     // Control temperature
     const float temp_c = readTemperatureC();
-    const int32_t temp_scaled = static_cast<int32_t>(std::lround(temp_c * 100.0f));
-    telemetry_.temp_in_100 = (temp_scaled > 0) ? static_cast<uint16_t>(temp_scaled) : 0U;
+    telemetry_.temp = temp_c;
 
     if (!water_ok) {
         stopHeater();
-    }
-    else {
-        const float target_temp = static_cast<float>(setts_.target_temp_100) / 100.0f;
-        if (temp_c < target_temp) {
+    } else {
+        const float kp = static_cast<float>(setts_.heater_max_force) / 100.0f;
+        const float power_eff = static_cast<float>(HEATER_POWER) * kp;
+
+        if (temp_c < setts_.target_temp && power_eff > 0.0f) {
             // t = (c * m * delta_T) / (P * kp) [m ~= V for density ~ 1 g/ml]
-            const float delta_t = (target_temp - temp_c) + static_cast<float>(TEMP_INADVANCE);
-            if (delta_t > 0.0f && HEATER_POWER > 0.0f) {
-                const float joules = static_cast<float>(setts_.solution_heat_cap) *
-                                     static_cast<float>(setts_.volume_ml) * delta_t;
-                const float kp = static_cast<float>(setts_.heater_max_force) / 100.0f;
-                const uint32_t heater_sec = static_cast<uint32_t>(joules / (HEATER_POWER * kp) );
+            const float delta_t = (setts_.target_temp - temp_c) + static_cast<float>(TEMP_INADVANCE);
+            if (delta_t > 0.0f) {
+                const float joules = setts_.solution_heat_cap *
+                                     static_cast<float>(setts_.volume_ml) *
+                                     delta_t;
+                const float raw_sec = joules / power_eff;
+                const uint32_t heater_sec = raw_sec > 0.0f ? static_cast<uint32_t>(raw_sec) : 0U;
                 startHeaterCurve(heater_sec, now_ms);
+            } else {
+                stopHeater();
             }
-            else stopHeater();
+        } else {
+            stopHeater();
         }
-        else stopHeater();
     }
 
     triggerTelemetry();
 }
 
 void Cultivator::runTwelveHourTasks(uint32_t now_ms) {
-    (void)now_ms;
-
     // Read turbidity
-    const uint16_t turbidity = readRawTurbidity();
-    telemetry_.turbidity_ntu_100 = turbidity;
+    telemetry_.turbidity_ntu = readRawTurbidity();
 
     // Read pH
-    const float ph = readPH();
-    const int32_t ph_scaled = static_cast<int32_t>(std::lround(ph * 10.0f));
-    if (ph_scaled < 0) {
-        telemetry_.ph_10 = 0;
-    }
-    else if (ph_scaled > 255) {
-        telemetry_.ph_10 = 255;
-    }
-    else {
-        telemetry_.ph_10 = static_cast<uint8_t>(ph_scaled);
-    }
+    telemetry_.ph = readPH();
 }
 
 /* --- SENSOR READ FUNCTIONS --- */
-uint16_t Cultivator::readRawTurbidity() {
+float Cultivator::readRawTurbidity() {
     // TODO
-    return 0;
+    return 0.0f;
 }
 
 float Cultivator::readPH() {
@@ -170,7 +235,7 @@ float Cultivator::readTemperatureC() {
         }
     }
 
-    if (valid_count == 0) return 0;
+    if (valid_count == 0) return 0.0f;
 
     const uint16_t filtered_x100 = medianFilter(samples_x100, valid_count);
     return static_cast<float>(filtered_x100) / 100.0f;
@@ -193,6 +258,7 @@ void Cultivator::setHeaterState(bool enabled) {
     current_heater_duty_ = peak_duty;
     analogWrite(HEATER_MOS_PIN, current_heater_duty_);
 }
+
 void Cultivator::startHeaterCurve(uint32_t duration_sec, uint32_t now_ms) {
     if (duration_sec == 0) {
         stopHeater();
@@ -202,12 +268,14 @@ void Cultivator::startHeaterCurve(uint32_t duration_sec, uint32_t now_ms) {
     heater_start_ms_ = now_ms;
     heater_duration_ms_ = duration_sec * 1000UL;
 }
+
 void Cultivator::stopHeater() {
     heater_active_ = false;
     heater_duration_ms_ = 0;
     current_heater_duty_ = 0;
     analogWrite(HEATER_MOS_PIN, 0);
 }
+
 void Cultivator::updateHeaterCurve(uint32_t now_ms) {
     if (!heater_active_) return;
 
@@ -245,6 +313,7 @@ void Cultivator::updateHeaterCurve(uint32_t now_ms) {
 /* --- BUBBLING CONTROL FUNCTIONS --- */
 void Cultivator::setBubblingLevel(uint8_t level_percent) {
     // TODO
+    (void)level_percent;
 }
 
 /* --- LIGHT CONTROL FUNCTIONS --- */
@@ -253,15 +322,19 @@ void Cultivator::smoothLightTransition(bool turn_on) {
     light_fade_start_ms_ = millis();
     light_fading_ = true;
 }
+
 void Cultivator::updateLightFade(uint32_t now_ms) {
     if (!light_fading_) return;
 
     const uint32_t duration_ms = static_cast<uint32_t>(setts_.light_fade_sec) * 1000UL;
 
     if (duration_ms == 0) {
-        const uint16_t lb = light_fade_target_on_ ? setts_.lb_brightness : 0U;
-        const uint16_t ls = light_fade_target_on_ ? setts_.ls_brightness : 0U;
-        const uint16_t lu = light_fade_target_on_ ? setts_.lu_brightness : 0U;
+        const float mult = light_fade_target_on_ ? 1.0f : 0.0f;
+        const float max_duty = static_cast<float>(PWM_MAX_DUTY);
+
+        const uint16_t lb = static_cast<uint16_t>(max_duty * (static_cast<float>(setts_.lb_brightness) / 100.0f) * mult);
+        const uint16_t ls = static_cast<uint16_t>(max_duty * (static_cast<float>(setts_.ls_brightness) / 100.0f) * mult);
+        const uint16_t lu = static_cast<uint16_t>(max_duty * (static_cast<float>(setts_.lu_brightness) / 100.0f) * mult);
 
         analogWrite(LB_PIN, lb);
         analogWrite(LS_PIN, ls);
@@ -281,9 +354,10 @@ void Cultivator::updateLightFade(uint32_t now_ms) {
         ratio = light_fade_target_on_ ? raw_progress : (1.0f - raw_progress);
     }
 
-    const uint16_t lb = static_cast<uint16_t>(static_cast<float>(setts_.lb_brightness) * ratio);
-    const uint16_t ls = static_cast<uint16_t>(static_cast<float>(setts_.ls_brightness) * ratio);
-    const uint16_t lu = static_cast<uint16_t>(static_cast<float>(setts_.lu_brightness) * ratio);
+    const float max_duty = static_cast<float>(PWM_MAX_DUTY);
+    const uint16_t lb = static_cast<uint16_t>(max_duty * (static_cast<float>(setts_.lb_brightness) / 100.0f) * ratio);
+    const uint16_t ls = static_cast<uint16_t>(max_duty * (static_cast<float>(setts_.ls_brightness) / 100.0f) * ratio);
+    const uint16_t lu = static_cast<uint16_t>(max_duty * (static_cast<float>(setts_.lu_brightness) / 100.0f) * ratio);
 
     analogWrite(LB_PIN, lb);
     analogWrite(LS_PIN, ls);
