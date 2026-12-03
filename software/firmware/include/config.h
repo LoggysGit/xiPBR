@@ -47,6 +47,7 @@
 
 #define BAUDRATE            115200                        // Serial baudrate
 #define PWM_MAX_DUTY        255U                          // Max PWM duty value
+#define MAX_ADC             4095.0f                       // Max ADC resolution
 
 #define MIN30_INTERVAL_MS   (30UL * 60UL * 1000UL)        // 30-minute interval in ms
 #define HOUR12_INTERVAL_MS  (12UL * 60UL * 60UL * 1000UL) // 12-hour interval in ms
@@ -56,6 +57,6 @@
 #define HARVEST_PUMP_MLS    0                             // Harvest pump flow rate, ml/s
 #define HARVEST_PREPUMP_S   30                            // Prepumping duration, s
 
-#define DEFAULT_HEADER      0x10
-#define LOG_HEADER          0x11
-#define TELEMETRY_HEADER    0x12
+#define DEFAULT_HEADER      0x10  // Default STM header
+#define LOG_HEADER          0x11  // Header for logs
+#define TELEMETRY_HEADER    0x12  // Header for telemetry data

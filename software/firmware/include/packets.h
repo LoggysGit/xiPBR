@@ -21,6 +21,7 @@ struct SettingsPacket {
     uint16_t    harvest_amount_ml;  // Harvest amount in milliliters
     // PWM Settings
     uint8_t     aeration_force;     // Aeration pump force in %
+    uint16_t    aeration_force_n;   // Aeration pump force while inactive mode (night) in %
     uint8_t     heater_max_force;   // Heater max forse in %
     uint8_t     lb_brightness;      // Bottom light in %
     uint8_t     ls_brightness;      // Side light in %
@@ -29,5 +30,4 @@ struct SettingsPacket {
     uint8_t     hours_active;       // Day schedule (hours active)
     uint8_t     light_fade_sec;     // Light fade (in/out) duration in seconds
     uint8_t     heater_fade_sec;    // Heater fade (on/off) duration in seconds
-    uint16_t    aeration_force_n;   // Aeration pump force while inactive mode (night)
 };

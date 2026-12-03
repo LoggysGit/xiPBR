@@ -6,6 +6,7 @@
 #include <cstring>
 
 #include <Arduino.h>
+#include <Wire.h>
 #include <OneWire.h>
 
 #include <DallasTemperature.h>
@@ -30,6 +31,11 @@ private:
     void runThirtyMinuteTasks(uint32_t now_ms);
     void runTwelveHourTasks(uint32_t now_ms);
 
+    // Daycycle control functions
+    bool readRtcHour(uint8_t& out_hour);
+    void updateDayNightCycle(uint32_t now_ms);
+    void applyDayNightMode(uint8_t mode);
+
     // Sensor readers
     float readRawTurbidity();
     float readPH();
@@ -49,14 +55,14 @@ private:
 
     void updateHarvest(uint32_t now_ms);
 
-    //void doseAcid(float volume_ml);   // IN FUTURE
-    //void doseBase(float volume_ml);   // IN FUTURE
+    void doseAcid(float volume_ml);   // IN FUTURE
+    void doseBase(float volume_ml);   // IN FUTURE
 
     void triggerTelemetry();
 
     // Inner math & processing
     static uint16_t medianFilter(const uint16_t* values, size_t count);
-    //uint16_t calculateRequiredABDose();   // IN FUTURE
+    uint16_t calculateRequiredABDose();   // IN FUTURE
 
 private:
     // Packet references
@@ -74,6 +80,8 @@ private:
     // Loop timers
     uint32_t last_30m_ms_ = 0;
     uint32_t last_12h_ms_ = 0;
+
+    uint32_t last_rtc_ms_ = 0;
 
     // Light control variables
     bool     light_fading_ = false;

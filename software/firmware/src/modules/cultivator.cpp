@@ -1,7 +1,13 @@
 #include "cultivator.h"
 
-#include <cmath>
-#include <cstring>
+namespace {
+    constexpr uint8_t DS3231_ADDR = 0x68U;
+    constexpr uint8_t DS3231_REG_HOURS = 0x02U;
+
+    uint8_t bcdToDec(uint8_t val) {
+        return static_cast<uint8_t>(((val >> 4) * 10U) + (val & 0x0FU));
+    }
+} // namespace
 
 Cultivator::Cultivator(TelemetryPacket& telemetry, SettingsPacket& setts, DataBridge& dataBridge)
     : telemetry_(telemetry),
@@ -23,12 +29,16 @@ Cultivator::Cultivator(TelemetryPacket& telemetry, SettingsPacket& setts, DataBr
       current_heater_duty_(0) {}
 
 bool Cultivator::init() {
+    analogReadResolution(12);
+
     /* Set pins */
     pinMode(TEMP_SENSOR_PIN, INPUT_PULLUP);
     pinMode(PH_SENSOR_PIN, INPUT);
     pinMode(WL_SENSOR_PIN, INPUT);
+    pinMode(TURB_SENSOR_PIN, INPUT_ANALOG);
 
     pinMode(HEATER_MOS_PIN, OUTPUT);
+    pinMode(AERATOR_MOS_PIN, OUTPUT);
     pinMode(LB_PIN, OUTPUT);
     pinMode(LS_PIN, OUTPUT);
     pinMode(LU_PIN, OUTPUT);
@@ -42,6 +52,12 @@ bool Cultivator::init() {
     pinMode(TB6612_BIN2_PIN, OUTPUT);
     pinMode(TB6612_STBY_PIN, OUTPUT);
 
+    digitalWrite(HEATER_MOS_PIN, LOW);
+    analogWrite(HEATER_MOS_PIN, 0);
+    digitalWrite(AERATOR_MOS_PIN, LOW);
+    analogWrite(AERATOR_MOS_PIN, 0);
+    digitalWrite(PH_MOTOR_PIN, LOW);
+
     digitalWrite(TB6612_STBY_PIN, LOW);
     digitalWrite(TB6612_AIN1_PIN, LOW);
     digitalWrite(TB6612_AIN2_PIN, LOW);
@@ -49,10 +65,6 @@ bool Cultivator::init() {
     digitalWrite(TB6612_BIN2_PIN, LOW);
     analogWrite(TB6612_PWMA_PIN, 0);
     analogWrite(TB6612_PWMB_PIN, 0);
-
-    digitalWrite(HEATER_MOS_PIN, LOW);
-    digitalWrite(PH_MOTOR_PIN, LOW);
-    analogWrite(HEATER_MOS_PIN, 0);
 
     /* Init telemetry defaults */
     telemetry_.temp = 0.0f;
@@ -66,11 +78,25 @@ bool Cultivator::init() {
     const uint32_t now_ms = millis();
     last_30m_ms_ = now_ms;
     last_12h_ms_ = now_ms;
+    last_rtc_ms_ = now_ms;
     initialized_ = true;
 
-    /* Init sensors and wires */
+    /* Init I2C & sensors */
+    Wire.setSDA(I2C_SDA_PIN);
+    Wire.setSCL(I2C_SCL_PIN);
+    Wire.begin();
+
     tempSensor_.begin();
     tempSensor_.setResolution(12);
+
+    uint8_t hour = 0;
+    if (readRtcHour(hour)) {
+        const uint8_t mode = (hour < setts_.hours_active) ? 1U : 0U;
+        current_daynight_mode_ = mode;
+        applyDayNightMode(mode);
+    } else {
+        setBubblingLevel(setts_.aeration_force);
+    }
 
     return true;
 }
@@ -80,9 +106,10 @@ void Cultivator::tick() {
 
     const uint32_t now_ms = millis();
 
-    // Update non-blocking PWM transitions
+    // Update PWM transitions
     updateLightFade(now_ms);
     updateHeaterCurve(now_ms);
+    updateHarvest(now_ms);
 
     // Execute 12h cycle tick
     if (static_cast<uint32_t>(now_ms - last_12h_ms_) >= HOUR12_INTERVAL_MS) {
@@ -96,9 +123,68 @@ void Cultivator::tick() {
         runThirtyMinuteTasks(now_ms);
     }
 
-    // Read real time
-    // - [not used yet]
+    // Read time (for daycycle)
+    if (static_cast<uint32_t>(now_ms - last_rtc_ms_) >= 1000UL) {
+        last_rtc_ms_ = now_ms;
+        updateDayNightCycle(now_ms);
+    }
 }
+
+/* --- Daycycle functions --- */
+bool Cultivator::readRtcHour(uint8_t& out_hour) {
+    Wire.beginTransmission(DS3231_ADDR);
+    Wire.write(DS3231_REG_HOURS);
+    if (Wire.endTransmission(false) != 0) {
+        return false;
+    }
+
+    if (Wire.requestFrom(DS3231_ADDR, static_cast<uint8_t>(1U)) != 1U || Wire.available() < 1) {
+        return false;
+    }
+
+    uint8_t raw = static_cast<uint8_t>(Wire.read());
+    if (raw & 0x40U) {
+        // 12-hour format
+        const bool is_pm = (raw & 0x20U) != 0;
+        uint8_t hr12 = bcdToDec(static_cast<uint8_t>(raw & 0x1FU));
+        if (hr12 == 12U) hr12 = 0U;
+        out_hour = static_cast<uint8_t>(hr12 + (is_pm ? 12U : 0U));
+    } else {
+        // 24-hour format
+        out_hour = bcdToDec(static_cast<uint8_t>(raw & 0x3FU));
+    }
+
+    return out_hour < 24U;
+}
+
+void Cultivator::updateDayNightCycle(uint32_t now_ms) {
+    (void)now_ms;
+
+    uint8_t hour = 0;
+    if (!readRtcHour(hour)) return;
+
+    const uint8_t target_mode = (hour < setts_.hours_active) ? 1U : 0U;
+    if (target_mode != current_daynight_mode_) {
+        current_daynight_mode_ = target_mode;
+        applyDayNightMode(target_mode);
+    }
+}
+
+void Cultivator::applyDayNightMode(uint8_t mode) {
+    if (mode == 1U) {
+        smoothLightTransition(true);
+        const uint8_t day_aeration = (setts_.aeration_force > 100U) ? 100U : setts_.aeration_force;
+        setBubblingLevel(day_aeration);
+    } else {
+        smoothLightTransition(false);
+        const uint8_t night_aeration = (setts_.aeration_force_n > 100U)
+                                           ? 100U
+                                           : static_cast<uint8_t>(setts_.aeration_force_n);
+        setBubblingLevel(night_aeration);
+    }
+}
+
+/* --- Harvesting --- */
 
 bool Cultivator::harvest() {
     if (!initialized_ || harvest_running_ || HARVEST_PUMP_MLS <= 0.0f) return false;
@@ -163,6 +249,8 @@ void Cultivator::updateHarvest(uint32_t now_ms) {
     harvest_reversing_ = false;
 }
 
+/* --- Timers --- */
+
 void Cultivator::runThirtyMinuteTasks(uint32_t now_ms) {
     // Process water level first
     const bool water_ok = readWaterLevel();
@@ -174,7 +262,8 @@ void Cultivator::runThirtyMinuteTasks(uint32_t now_ms) {
 
     if (!water_ok) {
         stopHeater();
-    } else {
+    }
+    else {
         const float kp = static_cast<float>(setts_.heater_max_force) / 100.0f;
         const float power_eff = static_cast<float>(HEATER_POWER) * kp;
 
@@ -207,10 +296,36 @@ void Cultivator::runTwelveHourTasks(uint32_t now_ms) {
     telemetry_.ph = readPH();
 }
 
-/* --- SENSOR READ FUNCTIONS --- */
+/* --- Sensors --- */
 float Cultivator::readRawTurbidity() {
-    // TODO
-    return 0.0f;
+    if (!initialized_) return 0.0f;
+
+    uint16_t samples[MEDIAN_MAX_SAMPLES] = {0};
+    size_t valid_count = 0;
+
+    for (size_t i = 0; i < MEDIAN_MAX_SAMPLES; ++i) {
+        const int raw_adc = analogRead(TURB_SENSOR_PIN);
+        if (raw_adc >= 0 && raw_adc <= 4095) {
+            samples[valid_count++] = static_cast<uint16_t>(raw_adc);
+        }
+    }
+
+    if (valid_count == 0) return 0.0f;
+
+    const uint16_t filtered_adc = medianFilter(samples, valid_count);
+
+    // Convert 12-bit ADC
+    constexpr float kPinVref = 3.3f;
+    constexpr float kDividerGain = 1.5f;
+
+    const float voltage = (static_cast<float>(filtered_adc) / MAX_ADC) * kPinVref * kDividerGain;
+
+    // Approximate turbidity curve
+    float ntu = -1120.4f * voltage * voltage + 5742.3f * voltage - 4352.9f;
+    if (ntu < 0.0f) ntu = 0.0f;
+    if (ntu > 3000.0f) ntu = 3000.0f;
+
+    return ntu;
 }
 
 float Cultivator::readPH() {
@@ -226,7 +341,7 @@ float Cultivator::readTemperatureC() {
         tempSensor_.requestTemperatures();
         const float raw_c = tempSensor_.getTempCByIndex(0);
 
-        // Remove errors and corrupted values
+        // Remove errors/corrupted
         if (raw_c > -55.0f && raw_c < 125.0f) {
             const int32_t scaled = static_cast<int32_t>(std::lround(raw_c * 100.0f));
             if (scaled >= 0 && scaled <= 65535) {
@@ -242,11 +357,21 @@ float Cultivator::readTemperatureC() {
 }
 
 bool Cultivator::readWaterLevel() {
-    // TODO
-    return false;
+    if (!initialized_) return false;
+
+    uint8_t high_count = 0;
+    constexpr uint8_t kSamples = 7;
+
+    for (uint8_t i = 0; i < kSamples; ++i) {
+        if (digitalRead(WL_SENSOR_PIN) == HIGH) {
+            ++high_count;
+        }
+    }
+
+    return high_count > (kSamples / 2U);
 }
 
-/* --- HEATER CONTROL FUNCTIONS --- */
+/* --- Heater --- */
 void Cultivator::setHeaterState(bool enabled) {
     if (!enabled) {
         stopHeater();
@@ -310,13 +435,22 @@ void Cultivator::updateHeaterCurve(uint32_t now_ms) {
     analogWrite(HEATER_MOS_PIN, current_heater_duty_);
 }
 
-/* --- BUBBLING CONTROL FUNCTIONS --- */
+/* --- Bubbling --- */
 void Cultivator::setBubblingLevel(uint8_t level_percent) {
-    // TODO
-    (void)level_percent;
+    if (!initialized_) return;
+
+    const uint8_t clamped_pct = (level_percent > 100U) ? 100U : level_percent;
+
+    uint16_t duty = 0;
+    if (clamped_pct > 0U && PWM_MAX_DUTY > 0U) {
+        const uint32_t scaled = (static_cast<uint32_t>(PWM_MAX_DUTY) * clamped_pct) / 100U;
+        duty = (scaled > PWM_MAX_DUTY) ? static_cast<uint16_t>(PWM_MAX_DUTY) : static_cast<uint16_t>(scaled);
+    }
+
+    analogWrite(AERATOR_MOS_PIN, duty);
 }
 
-/* --- LIGHT CONTROL FUNCTIONS --- */
+/* --- Light --- */
 void Cultivator::smoothLightTransition(bool turn_on) {
     light_fade_target_on_ = turn_on;
     light_fade_start_ms_ = millis();
@@ -364,13 +498,21 @@ void Cultivator::updateLightFade(uint32_t now_ms) {
     analogWrite(LU_PIN, lu);
 }
 
-/* --- TELEMETRY SENDING --- */
+/* --- pH --- */
+void Cultivator::doseAcid(float volume_ml){
+    // TODO
+}
+void Cultivator::doseBase(float volume_ml){
+    // TODO
+}
+
+/* --- Telemetry transmit --- */
 void Cultivator::triggerTelemetry() {
     telemetry_.uptime_sec = millis() / 1000UL;
     bridgeObjRef_.sendTelemetry(telemetry_);
 }
 
-/* --- INNER MATH & PROCESSING FUNCTIONS --- */
+/* --- Math & Processing --- */
 uint16_t Cultivator::medianFilter(const uint16_t* values, size_t count) {
     if (values == nullptr || count == 0) return 0;
 
@@ -390,4 +532,8 @@ uint16_t Cultivator::medianFilter(const uint16_t* values, size_t count) {
 
     if (n % 2 == 1) return buf[n / 2];
     return static_cast<uint16_t>((static_cast<uint32_t>(buf[n / 2 - 1]) + static_cast<uint32_t>(buf[n / 2])) / 2U);
+}
+
+uint16_t calculateRequiredABDose(){
+    // TODO
 }
