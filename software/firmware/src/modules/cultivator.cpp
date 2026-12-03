@@ -300,6 +300,35 @@ void Cultivator::runTwelveHourTasks(uint32_t now_ms) {
 float Cultivator::readRawTurbidity() {
     if (!initialized_) return 0.0f;
 
+    const bool keep_driver_awake = harvest_running_;
+    const uint32_t forward_ms = static_cast<uint32_t>(
+        (static_cast<float>(HARVEST_PREPUMP_S) * 0.5f) * 1000.0f
+    );
+    const uint32_t reverse_ms = static_cast<uint32_t>(
+        static_cast<float>(HARVEST_PREPUMP_S) * 1000.0f
+    );
+
+    auto stopPumpA = [keep_driver_awake]() {
+        digitalWrite(TB6612_AIN1_PIN, LOW);
+        digitalWrite(TB6612_AIN2_PIN, LOW);
+        analogWrite(TB6612_PWMA_PIN, 0);
+        if (!keep_driver_awake) {
+            digitalWrite(TB6612_STBY_PIN, LOW);
+        }
+    };
+
+    // Prime liquid up
+    if (forward_ms > 0U) {
+        digitalWrite(TB6612_STBY_PIN, HIGH);
+        digitalWrite(TB6612_AIN1_PIN, HIGH);
+        digitalWrite(TB6612_AIN2_PIN, LOW);
+        analogWrite(TB6612_PWMA_PIN, PWM_MAX_DUTY);
+
+        const uint32_t start_fwd = millis();
+        while (static_cast<uint32_t>(millis() - start_fwd) < forward_ms) { }
+    }
+
+    // Get samples
     uint16_t samples[MEDIAN_MAX_SAMPLES] = {0};
     size_t valid_count = 0;
 
@@ -309,6 +338,18 @@ float Cultivator::readRawTurbidity() {
             samples[valid_count++] = static_cast<uint16_t>(raw_adc);
         }
     }
+
+    // Return liquid
+    if (reverse_ms > 0U) {
+        digitalWrite(TB6612_STBY_PIN, HIGH);
+        digitalWrite(TB6612_AIN1_PIN, LOW);
+        digitalWrite(TB6612_AIN2_PIN, HIGH);
+        analogWrite(TB6612_PWMA_PIN, PWM_MAX_DUTY);
+
+        const uint32_t start_rev = millis();
+        while (static_cast<uint32_t>(millis() - start_rev) < reverse_ms) { }
+    }
+    stopPumpA();
 
     if (valid_count == 0) return 0.0f;
 
@@ -536,4 +577,5 @@ uint16_t Cultivator::medianFilter(const uint16_t* values, size_t count) {
 
 uint16_t calculateRequiredABDose(){
     // TODO
+    return 0;
 }

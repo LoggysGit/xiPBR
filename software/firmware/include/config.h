@@ -43,7 +43,7 @@
 
 // === CONFIGURATION === //
 #define HEATER_POWER        50                            // Heater power, W
-#define TEMP_INADVANCE      3                             // Temperature lead margin, C
+#define TEMP_INADVANCE      1                             // Temperature lead margin, C
 
 #define BAUDRATE            115200                        // Serial baudrate
 #define PWM_MAX_DUTY        255U                          // Max PWM duty value
@@ -54,7 +54,7 @@
 
 #define MEDIAN_MAX_SAMPLES  31                            // Median filter window size
 
-#define HARVEST_PUMP_MLS    0                             // Harvest pump flow rate, ml/s
+#define HARVEST_PUMP_MLS    1.6f                          // Harvest pump flow rate, ml/s
 #define HARVEST_PREPUMP_S   30                            // Prepumping duration, s
 
 #define DEFAULT_HEADER      0x10  // Default STM header
