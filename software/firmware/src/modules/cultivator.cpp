@@ -367,7 +367,7 @@ void Cultivator::updateLightFade(uint32_t now_ms) {
 /* --- TELEMETRY SENDING --- */
 void Cultivator::triggerTelemetry() {
     telemetry_.uptime_sec = millis() / 1000UL;
-    bridgeObjRef_.sendTelemetryData(telemetry_);
+    bridgeObjRef_.sendTelemetry(telemetry_);
 }
 
 /* --- INNER MATH & PROCESSING FUNCTIONS --- */

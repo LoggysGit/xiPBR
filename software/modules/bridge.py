@@ -10,7 +10,6 @@ from serial import SerialException
 
 from .config import *
 
-
 def _crc16_ccitt(data: bytes) -> int:
     """ Computes CRC16-CCITT (poly 0x1021, init 0xFFFF) """
     crc = 0xFFFF
@@ -22,7 +21,6 @@ def _crc16_ccitt(data: bytes) -> int:
             else:
                 crc = (crc << 1) & 0xFFFF
     return crc
-
 
 class Bridge:
     """ USB/UART Bridge class """

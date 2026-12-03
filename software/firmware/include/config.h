@@ -18,7 +18,7 @@
 #define LS_PIN              PB1   // Side light PWM
 #define LU_PIN              PB8   // Top light PWM
 
-// TB6612FNG motor driver (pumps A and B)
+// TB6612FNG driver (pumps A and B)
 #define TB6612_PWMA_PIN     PA8   // Pump A speed (PWM)
 #define TB6612_AIN1_PIN     PB12  // Pump A direction 1
 #define TB6612_AIN2_PIN     PB13  // Pump A direction 2
@@ -42,7 +42,7 @@
 #define SERVO_PIN           PA10  // Servo signal (PWM)
 
 // === CONFIGURATION === //
-#define HEATER_POWER        (12 * 4)                      // Heater power, W
+#define HEATER_POWER        50                            // Heater power, W
 #define TEMP_INADVANCE      3                             // Temperature lead margin, C
 
 #define BAUDRATE            115200                        // Serial baudrate
@@ -53,5 +53,9 @@
 
 #define MEDIAN_MAX_SAMPLES  31                            // Median filter window size
 
-#define HARVEST_PUMP_MLS    x                             // Harvest pump flow rate, ml/s
-#define HARVEST_PREPUMP_S   30                            // Prepumping / reverse duration, s
+#define HARVEST_PUMP_MLS    0                             // Harvest pump flow rate, ml/s
+#define HARVEST_PREPUMP_S   30                            // Prepumping duration, s
+
+#define DEFAULT_HEADER      0x10
+#define LOG_HEADER          0x11
+#define TELEMETRY_HEADER    0x12

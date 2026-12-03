@@ -27,7 +27,9 @@ public:
 
     void tick();
 
-    bool sendTelemetryData(const TelemetryPacket& packet);
+    bool sendTelemetry(const TelemetryPacket& packet);
+    bool sendLog(const char* script, const char* level, const char* log);
+
     void setCommandCallback(CommandCallback cb);
 
 private:
@@ -35,6 +37,8 @@ private:
     void readIncomingLines();
     void handleLine(const char* line);
     bool writeJsonLine(const JsonDocument& doc);
+
+    bool send(const uint8_t* data, size_t len, uint8_t header = DEFAULT_HEADER);
 
     // Memory functions
     bool writeSettingsStorage(const SettingsPacket& data);
